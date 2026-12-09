@@ -1,0 +1,82 @@
+# LeoGPS
+
+替代 Nnzs 的定位桥接 App：把 iPhone 的 GPS 坐标拼成 NMEA 语句，每秒写给蓝牙尾插。
+
+协议全部来自 `sysdiagnose` 里抓到的真实会话，见 `../unpacked/Leo协议还原报告.md`。
+
+## 协议对照
+
+| 项目 | 值 |
+|---|---|
+| 认证服务 | `0000FAA1-0000-1000-8000-00805F8C12AB` |
+| 认证写入 | `000021E1-0000-1000-8000-00805F8C12AB` |
+| 认证回执 | `000021E2-0000-1000-8000-00805F8C12AB`（Notify） |
+| GPS 服务 | `0000FBB2-0000-1000-8000-00805F8C12AB` |
+| GPS 写入 | `000032E1-0000-1000-8000-00805F8C12AB` |
+| 帧格式 | `$GPGGA,...` + `$GPRMC,...`，共 138 字节，无校验和，明文 ASCII |
+| 频率 | 1 Hz |
+
+握手：
+
+```
+连接 → 订阅 21E2 → 写 21E1（任意字符串）→ 收到 "authSuc" → 回写 21E1 "authSuc"
+     → 每秒写 32E1（NMEA 138 字节）
+```
+
+## 目录
+
+```
+leogps/
+├── project.yml                  XcodeGen 工程定义（含 Info.plist 全部权限）
+├── LeoGPS/
+│   ├── LeoGPSApp.swift          入口
+│   ├── AppModel.swift           BLE + 定位 + NMEA 组帧
+│   └── ContentView.swift        界面
+└── .github/workflows/build.yml  云端编译，产出未签名 ipa
+```
+
+## 编译（不需要 Mac）
+
+1. 在 GitHub 新建一个空仓库（Private 或 Public 都行）
+2. 把本目录推到仓库根目录：
+
+```bash
+cd leogps
+git init
+git add .
+git commit -m "init"
+git branch -M main
+git remote add origin https://github.com/<你的用户名>/leogps.git
+git push -u origin main
+```
+
+3. 推送后 GitHub 会自动跑 `Build IPA`，约 3–5 分钟
+4. 进仓库 → Actions → 最新一次运行 → 底部 Artifacts → 下载 `LeoGPS-ipa`
+5. 解压得到 `LeoGPS.ipa`
+
+## 安装到 iPhone（Windows 即可）
+
+用 **Sideloadly**（免费）：
+
+1. 下载：https://sideloadly.io/
+2. iPhone 用数据线连电脑，信任此电脑
+3. Sideloadly 里选择 `LeoGPS.ipa`，Apple ID 填你的
+4. 点 Start，输入密码（会用于生成签名，不走网络明文）
+5. 手机 设置 → 通用 → VPN 与设备管理 → 信任你的 Apple ID
+6. 打开 App
+
+免费 Apple ID 签名 **7 天有效**，到期用同样方式重签一次。
+付费开发者证书（688/年）签名 **1 年有效**。
+
+## 使用
+
+1. 打开 App，允许蓝牙、允许定位（**选「始终」**，否则锁屏后停止）
+2. 尾插上电，App 自动扫描 `Leo` / `LBS` 开头的设备并连接
+3. 状态变成「已连接 · 正在发送定位」即成功
+4. 锁屏也可以继续跑，前提是定位权限是「始终」
+
+## 注意
+
+- **iOS 需要后台定位才能保持运行**，所以状态栏会有一个定位箭头，正常现象
+- 免费签名到期后 App 会闪退，这不是 bug，重签即可
+- 尾插是独占连接，App 运行时 Nnzs 连不上（反之亦然）

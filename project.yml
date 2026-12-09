@@ -1,0 +1,50 @@
+name: LeoGPS
+options:
+  bundleIdPrefix: com.leogps
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+targets:
+  LeoGPS:
+    type: application
+    platform: iOS
+    sources:
+      - path: LeoGPS
+    info:
+      path: LeoGPS/Info.plist
+      properties:
+        CFBundleDisplayName: Leo GPS
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UIBackgroundModes:
+          - bluetooth-central
+          - location
+        NSBluetoothAlwaysUsageDescription: 需要蓝牙连接到尾插设备，把手机定位发送给它。
+        NSBluetoothPeripheralUsageDescription: 需要蓝牙连接到尾插设备，把手机定位发送给它。
+        NSLocationWhenInUseUsageDescription: 需要定位，把当前位置通过蓝牙发送给尾插。
+        NSLocationAlwaysAndWhenInUseUsageDescription: 需要持续定位（包括锁屏后），把位置通过蓝牙发送给尾插。
+        NSLocationAlwaysUsageDescription: 需要持续定位（包括锁屏后），把位置通过蓝牙发送给尾插。
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.leogps.app
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+
+schemes:
+  LeoGPS:
+    build:
+      targets:
+        LeoGPS: all
+    run:
+      config: Release
