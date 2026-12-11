@@ -4,13 +4,15 @@ import CoreLocation
 import Combine
 import UIKit
 
-// MARK: - 协议常量（从 sysdiagnose 还原，勿改）
+// MARK: - 协议常量（从 sysdiagnose 还原）
+// 匹配一律用字符串包含判断，避免 CBUUID 表示形式差异导致匹配失败
 enum Leo {
-    static let svcAuth = CBUUID(string: "0000FAA1-0000-1000-8000-00805F8C12AB")
-    static let svcGPS  = CBUUID(string: "0000FBB2-0000-1000-8000-00805F8C12AB")
-    static let chAuthWrite = CBUUID(string: "000021E1-0000-1000-8000-00805F8C12AB")
-    static let chAuthNotify = CBUUID(string: "000021E2-0000-1000-8000-00805F8C12AB")
-    static let chGPS = CBUUID(string: "000032E1-0000-1000-8000-00805F8C12AB")
+    static let advKey = "AF30"
+    static let svcAuthKey = "FAA1"
+    static let svcGPSKey = "FBB2"
+    static let chAuthWriteKey = "21E1"
+    static let chAuthNotifyKey = "21E2"
+    static let chGPSKey = "32E1"
 }
 
 enum LinkState: String {
@@ -63,10 +65,15 @@ final class AppModel: NSObject, ObservableObject {
     private var chAuthWrite: CBCharacteristic?
     private var chAuthNotify: CBCharacteristic?
     private var chGPS: CBCharacteristic?
+    private var gpsWriteType: CBCharacteristicWriteType = .withResponse
     private var authed = false
     private var timer: Timer?
     private var wantRun = false
     private var scanWatchdog: DispatchWorkItem?
+    private var discoverWatchdog: DispatchWorkItem?
+    private var authFallback: DispatchWorkItem?
+    private var pendingLBS: (CBPeripheral, String, NSNumber)?
+    private var blocked: [UUID: Date] = [:]
 
     private let locManager = CLLocationManager()
     private var lastLocation: CLLocation?
@@ -101,20 +108,31 @@ final class AppModel: NSObject, ObservableObject {
 
     func stop() {
         wantRun = false
-        scanWatchdog?.cancel()
+        cancelWatchdogs()
         timer?.invalidate()
         timer = nil
         authed = false
+        pendingLBS = nil
         central?.stopScan()
         if let p = target, let c = central {
             c.cancelPeripheralConnection(p)
         }
         target = nil
+        clearChannels()
+        setState(.idle)
+        append("已停止")
+    }
+
+    private func clearChannels() {
         chAuthWrite = nil
         chAuthNotify = nil
         chGPS = nil
-        setState(.idle)
-        append("已停止")
+    }
+
+    private func cancelWatchdogs() {
+        scanWatchdog?.cancel(); scanWatchdog = nil
+        discoverWatchdog?.cancel(); discoverWatchdog = nil
+        authFallback?.cancel(); authFallback = nil
     }
 
     // MARK: 权限
@@ -135,12 +153,12 @@ final class AppModel: NSObject, ObservableObject {
     private func beginScan() {
         guard let central = central, central.state == .poweredOn, target == nil else { return }
         setState(.scanning)
-        // 允许重复回调，避免 iOS 只上报一次后我们就再也收不到
+        let now = Date()
+        blocked = blocked.filter { now.timeIntervalSince($0.value) < 20 }
         central.scanForPeripherals(withServices: nil,
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         append("开始扫描…")
 
-        // iOS 扫描会被系统限流，6 秒没有结果就重启一次
         scanWatchdog?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self = self, self.wantRun, self.target == nil else { return }
@@ -189,41 +207,76 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
+        if let t = blocked[peripheral.identifier], Date().timeIntervalSince(t) < 20 { return }
+
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name
             ?? ""
         let upper = name.uppercased()
 
-        // 名字匹配，或广播里带 AF30 服务——后者更可靠，名字为空也能认出来
-        var match = upper.contains("LEO") || upper.contains("LBS")
-        if !match {
-            let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
-            match = advServices.contains(CBUUID(string: "AF30"))
-        }
-        guard match else { return }
+        let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let advStr = advServices.map { $0.uuidString.uppercased() }.joined(separator: ",")
+        let hasAdvKey = advStr.contains(Leo.advKey) || advStr.contains(Leo.svcGPSKey)
 
+        let isLeo = upper.contains("LEO") || hasAdvKey
+        let isLBS = upper.contains("LBS") && !isLeo
+
+        if isLeo {
+            connectNow(central, peripheral, name: name, rssi: RSSI)
+        } else if isLBS {
+            if pendingLBS == nil {
+                pendingLBS = (peripheral, name, RSSI)
+                append("看到旧尾插 \(name.isEmpty ? "(无名)" : name)，等 2.5 秒看有没有 Leo")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    guard let self = self, self.wantRun, self.target == nil else { return }
+                    if let p = self.pendingLBS {
+                        self.pendingLBS = nil
+                        self.connectNow(central, p.0, name: p.1, rssi: p.2)
+                    }
+                }
+            }
+        }
+    }
+
+    private func connectNow(_ central: CBCentralManager, _ peripheral: CBPeripheral,
+                            name: String, rssi: NSNumber) {
         scanWatchdog?.cancel()
+        pendingLBS = nil
         central.stopScan()
         target = peripheral
         peripheral.delegate = self
         deviceName = name.isEmpty ? "(未知设备)" : name
         setState(.connecting)
-        append("发现 \(deviceName)  \(RSSI) dBm，正在连接")
+        append("发现 \(deviceName)  \(rssi) dBm，正在连接")
         central.connect(peripheral, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        append("已连接，开始发现服务")
+        append("已连接，开始发现全部服务")
         setState(.authing)
-        peripheral.discoverServices([Leo.svcAuth, Leo.svcGPS])
+        peripheral.discoverServices(nil)
+
+        discoverWatchdog?.cancel()
+        let w = DispatchWorkItem { [weak self, weak peripheral] in
+            guard let self = self, let p = peripheral, self.target === p else { return }
+            if self.chGPS == nil || self.chAuthWrite == nil {
+                self.append("8 秒没找齐特征，断开重试")
+                self.blocked[p.identifier] = Date()
+                self.central?.cancelPeripheralConnection(p)
+            }
+        }
+        discoverWatchdog = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
     }
 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
         append("连接失败：\(error?.localizedDescription ?? "未知")")
+        blocked[peripheral.identifier] = Date()
         scanWatchdog?.cancel()
         target = nil
+        clearChannels()
         if wantRun {
             setState(.waiting)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.beginScan() }
@@ -236,12 +289,10 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         timer?.invalidate()
         timer = nil
         authed = false
-        scanWatchdog?.cancel()
-        chAuthWrite = nil
-        chAuthNotify = nil
-        chGPS = nil
+        cancelWatchdogs()
+        clearChannels()
         target = nil
-        append("连接已断开")
+        append("连接已断开 \(error?.localizedDescription ?? "")")
         if wantRun {
             setState(.waiting)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.beginScan() }
@@ -249,7 +300,15 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let services = peripheral.services else { return }
+        if let e = error {
+            append("发现服务失败：\(e.localizedDescription)")
+            return
+        }
+        guard let services = peripheral.services, !services.isEmpty else {
+            append("没发现任何服务")
+            return
+        }
+        append("服务(\(services.count))：\(services.map { $0.uuid.uuidString }.joined(separator: " | "))")
         for s in services {
             peripheral.discoverCharacteristics(nil, for: s)
         }
@@ -258,37 +317,63 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
-        guard let chars = service.characteristics else { return }
-        for c in chars {
-            if c.uuid == Leo.chAuthWrite { chAuthWrite = c }
-            if c.uuid == Leo.chAuthNotify { chAuthNotify = c }
-            if c.uuid == Leo.chGPS { chGPS = c }
+        if let e = error {
+            append("服务 \(service.uuid.uuidString) 特征失败：\(e.localizedDescription)")
+            return
         }
+        guard let chars = service.characteristics, !chars.isEmpty else { return }
+        let shortChars = chars.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+        append("特征 \(String(service.uuid.uuidString.prefix(8)))：\(shortChars)")
+
+        for c in chars {
+            let u = c.uuid.uuidString.uppercased()
+            if u.contains(Leo.chAuthWriteKey) { chAuthWrite = c }
+            else if u.contains(Leo.chAuthNotifyKey) { chAuthNotify = c }
+            else if u.contains(Leo.chGPSKey) {
+                chGPS = c
+                gpsWriteType = c.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+            }
+        }
+
         if let notify = chAuthNotify, !notify.isNotifying {
             peripheral.setNotifyValue(true, for: notify)
+            append("已订阅 \(String(notify.uuid.uuidString.prefix(8))) 通知")
         }
-        if chAuthWrite != nil && chAuthNotify != nil, !authed {
+
+        if chAuthWrite != nil && !authed {
             handshake(peripheral)
         }
+        if authed { startGPS(peripheral) }
     }
 
     private func handshake(_ peripheral: CBPeripheral) {
         guard let c = chAuthWrite else { return }
         let id = "\(Int(Date().timeIntervalSince1970))_leogps"
         peripheral.writeValue(Data(id.utf8), for: c, type: .withResponse)
-        append("发送握手标识 \(id)")
+        append("发送握手 \(id)")
+
+        authFallback?.cancel()
+        let w = DispatchWorkItem { [weak self, weak peripheral] in
+            guard let self = self, let p = peripheral, !self.authed, self.chGPS != nil else { return }
+            self.append("没等到 authSuc，直接开始发送")
+            self.authed = true
+            self.startGPS(p)
+        }
+        authFallback = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: w)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard characteristic.uuid == Leo.chAuthNotify,
-              let data = characteristic.value,
-              let text = String(data: data, encoding: .utf8) else { return }
-        append("尾插回应：\(text)")
+        guard let data = characteristic.value else { return }
+        let hex = data.map { String(format: "%02X", $0) }.joined()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        append("回执[\(String(characteristic.uuid.uuidString.prefix(8)))] \(text) (\(hex))")
 
         if !authed, text.contains("authSuc") {
             authed = true
+            authFallback?.cancel()
             if let c = chAuthWrite {
                 peripheral.writeValue(Data("authSuc".utf8), for: c, type: .withResponse)
             }
@@ -298,17 +383,27 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     private func startGPS(_ peripheral: CBPeripheral) {
+        guard chGPS != nil else {
+            append("没有 GPS 数据通道，等下一次")
+            return
+        }
+        discoverWatchdog?.cancel()
         timer?.invalidate()
+        let writeType = gpsWriteType
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self,
                   let p = self.target,
                   let ch = self.chGPS else { return }
-            guard let loc = self.lastLocation else { return }
+            guard let loc = self.lastLocation else {
+                self.append("还没有定位，先不发")
+                return
+            }
             let frame = NMEA.frame(for: loc, at: Date())
-            p.writeValue(frame, for: ch, type: .withResponse)
+            p.writeValue(frame, for: ch, type: writeType)
             DispatchQueue.main.async { self.sentCount += 1 }
         }
-        append("开始发送定位（每秒 1 条）")
+        setState(.running)
+        append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
     }
 }
 
@@ -326,6 +421,7 @@ extension AppModel: CLLocationManagerDelegate {
             manager.startUpdatingLocation()
         case .denied, .restricted:
             permissionHint = "定位权限被拒绝，收不到坐标"
+            append("定位被拒绝")
         default:
             break
         }
