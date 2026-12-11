@@ -63,16 +63,39 @@ jobs:
           xcrun simctl bootstatus "$DEV" -b || true
           APP=sim/Build/Products/Debug-iphonesimulator/LeoGPS.app
           xcrun simctl install "$DEV" "$APP"
-          xcrun simctl launch "$DEV" com.leogps.app || true
-          sleep 6
-          xcrun simctl io "$DEV" screenshot preview-auto.png || true
 
+          # 预先授权，避免权限弹窗遮挡界面（自检必须能看清界面）
+          xcrun simctl privacy "$DEV" grant location com.leogps.app || true
+          xcrun simctl privacy "$DEV" grant location-always com.leogps.app || true
+          xcrun simctl privacy "$DEV" grant all com.leogps.app || true
+
+          # 注入一个模拟位置（广州），用于验证「跟随定位」链路确实有坐标
+          xcrun simctl location "$DEV" set 23.082837,113.274832 || true
+
+          # ---------- 场景一：跟随手机定位 ----------
+          xcrun simctl launch "$DEV" com.leogps.app || true
+          sleep 8
+          xcrun simctl io "$DEV" screenshot preview-auto.png
+
+          # ---------- 场景二：手动选点（启动时自动模拟一次点击写回） ----------
           xcrun simctl terminate "$DEV" com.leogps.app || true
+          sleep 1
           xcrun simctl launch "$DEV" com.leogps.app -manualPreview || true
-          sleep 6
-          xcrun simctl io "$DEV" screenshot preview-manual.png || true
-          ls -lh preview-*.png || true
-        continue-on-error: true
+          sleep 9
+          xcrun simctl io "$DEV" screenshot preview-manual.png
+
+          # 把 App 的系统日志落盘，便于排查
+          xcrun simctl spawn "$DEV" log show --last 2m --predicate 'process == "LeoGPS"' > app.log 2>/dev/null || true
+
+          ls -lh preview-*.png
+          # ===== 门禁：截图必须存在且不是空白 =====
+          for f in preview-auto.png preview-manual.png; do
+            if [ ! -s "$f" ]; then echo "GATE FAIL: $f 不存在"; exit 1; fi
+            SZ=$(stat -f%z "$f")
+            echo "$f size=$SZ"
+            if [ "$SZ" -lt 40000 ]; then echo "GATE FAIL: $f 过小，疑似空白"; exit 1; fi
+          done
+          echo "GATE PASS: 截图已生成"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
@@ -85,6 +108,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LeoGPS-screenshots
-          path: preview-*.png
+          path: |
+            preview-*.png
+            app.log
           retention-days: 30
-          if-no-files-found: warn
+          if-no-files-found: error

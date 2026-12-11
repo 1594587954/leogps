@@ -18,6 +18,8 @@ struct MapPicker: UIViewRepresentable {
 
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                          action: #selector(Coordinator.handleTap(_:)))
+        tap.delegate = context.coordinator
+        tap.cancelsTouchesInView = false
         mv.addGestureRecognizer(tap)
 
         let center = coord ?? CLLocationCoordinate2D(latitude: 23.129, longitude: 113.264)
@@ -54,11 +56,17 @@ struct MapPicker: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var parent: MapPicker
         weak var mapView: MKMapView?
 
         init(_ p: MapPicker) { parent = p }
+
+        // 让自定义 tap 与地图自身的平移/缩放手势共存
+        func gestureRecognizer(_ g: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
 
         @objc func handleTap(_ g: UITapGestureRecognizer) {
             guard let mv = mapView else { return }

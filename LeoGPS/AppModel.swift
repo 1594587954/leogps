@@ -94,6 +94,10 @@ final class AppModel: NSObject, ObservableObject {
             manualCoord = CLLocationCoordinate2D(latitude: 23.129, longitude: 113.264)
             latText = "23.129000"
             lonText = "113.264000"
+            // 1.6 秒后模拟"在地图上点了一下"（深圳市民中心），用于自检写回链路
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                self?.pickManual(CLLocationCoordinate2D(latitude: 22.543099, longitude: 114.057868))
+            }
         }
     }
 
