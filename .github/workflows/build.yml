@@ -23,7 +23,7 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Build app (unsigned)
+      - name: Build app (unsigned, device)
         run: |
           xcodebuild -project LeoGPS.xcodeproj \
             -scheme LeoGPS \
@@ -42,9 +42,49 @@ jobs:
           zip -qry LeoGPS.ipa Payload
           ls -lh LeoGPS.ipa
 
-      - name: Upload artifact
+      # ---------- 模拟器自检：编译 + 启动 + 截图 ----------
+      - name: Build for simulator
+        run: |
+          xcodebuild -project LeoGPS.xcodeproj \
+            -scheme LeoGPS \
+            -sdk iphonesimulator \
+            -configuration Debug \
+            -derivedDataPath sim \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Run in simulator and screenshot
+        run: |
+          set -x
+          DEV=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          echo "simulator=$DEV"
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b || true
+          APP=sim/Build/Products/Debug-iphonesimulator/LeoGPS.app
+          xcrun simctl install "$DEV" "$APP"
+          xcrun simctl launch "$DEV" com.leogps.app || true
+          sleep 6
+          xcrun simctl io "$DEV" screenshot preview-auto.png || true
+
+          xcrun simctl terminate "$DEV" com.leogps.app || true
+          xcrun simctl launch "$DEV" com.leogps.app -manualPreview || true
+          sleep 6
+          xcrun simctl io "$DEV" screenshot preview-manual.png || true
+          ls -lh preview-*.png || true
+        continue-on-error: true
+
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: LeoGPS-ipa
           path: LeoGPS.ipa
           retention-days: 30
+
+      - name: Upload simulator screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeoGPS-screenshots
+          path: preview-*.png
+          retention-days: 30
+          if-no-files-found: warn

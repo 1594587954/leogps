@@ -1,10 +1,12 @@
 import SwiftUI
+import MapKit
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
+            modeCard
             statusCard
             coordCard
             hintCard
@@ -13,6 +15,45 @@ struct ContentView: View {
         }
         .padding(16)
         .background(Color(red: 0.07, green: 0.08, blue: 0.10).ignoresSafeArea())
+    }
+
+    // MARK: 定位来源
+    private var modeCard: some View {
+        VStack(spacing: 10) {
+            Picker("", selection: Binding(
+                get: { model.manualMode },
+                set: { model.setManualMode($0) }
+            )) {
+                Text("跟随手机定位").tag(false)
+                Text("手动选点").tag(true)
+            }
+            .pickerStyle(.segmented)
+
+            if model.manualMode {
+                MapPicker(coord: $model.manualCoord) { c in
+                    model.pickManual(c)
+                }
+                .frame(height: 180)
+                .cornerRadius(10)
+
+                HStack(spacing: 8) {
+                    Text("点地图任意位置即可选点")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    Button("用当前定位") { model.useCurrentAsManual() }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.14))
+                        .cornerRadius(7)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.06))
+        .cornerRadius(12)
     }
 
     private var statusCard: some View {
@@ -88,7 +129,7 @@ struct ContentView: View {
                 }
                 .padding(10)
             }
-            .frame(maxHeight: 260)
+            .frame(maxHeight: 200)
             .background(Color.black.opacity(0.35))
             .cornerRadius(12)
             .onChange(of: model.logLines.count) { count in

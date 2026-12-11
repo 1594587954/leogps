@@ -59,6 +59,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var sentCount = 0
     @Published var logLines: [String] = []
     @Published var permissionHint = ""
+    @Published var manualMode = false
+    @Published var manualCoord: CLLocationCoordinate2D?
 
     private var central: CBCentralManager?
     private var target: CBPeripheral?
@@ -85,6 +87,14 @@ final class AppModel: NSObject, ObservableObject {
         locManager.distanceFilter = kCLDistanceFilterNone
         locManager.pausesLocationUpdatesAutomatically = false
         locManager.showsBackgroundLocationIndicator = true
+
+        // 仅用于模拟器截图预览：带 -manualPreview 参数启动时直接进入手动选点
+        if ProcessInfo.processInfo.arguments.contains("-manualPreview") {
+            manualMode = true
+            manualCoord = CLLocationCoordinate2D(latitude: 23.129, longitude: 113.264)
+            latText = "23.129000"
+            lonText = "113.264000"
+        }
     }
 
     // MARK: 生命周期
@@ -133,6 +143,48 @@ final class AppModel: NSObject, ObservableObject {
         scanWatchdog?.cancel(); scanWatchdog = nil
         discoverWatchdog?.cancel(); discoverWatchdog = nil
         authFallback?.cancel(); authFallback = nil
+    }
+
+    // MARK: 手动选点
+
+    /// 实际要发送的坐标：手动模式用手选点，否则用手机定位
+    var effectiveLocation: CLLocation? {
+        if manualMode, let c = manualCoord {
+            return CLLocation(latitude: c.latitude, longitude: c.longitude)
+        }
+        return lastLocation
+    }
+
+    func setManualMode(_ on: Bool) {
+        manualMode = on
+        if on {
+            if manualCoord == nil { manualCoord = lastLocation?.coordinate }
+            append("已切换到手动选点")
+        } else {
+            append("已切换回跟随手机定位")
+        }
+        refreshCoordText()
+    }
+
+    func pickManual(_ c: CLLocationCoordinate2D) {
+        manualCoord = c
+        manualMode = true
+        refreshCoordText()
+        append(String(format: "手选坐标 %.6f, %.6f", c.latitude, c.longitude))
+    }
+
+    func useCurrentAsManual() {
+        guard let loc = lastLocation else {
+            append("还没拿到手机定位，稍等")
+            return
+        }
+        pickManual(loc.coordinate)
+    }
+
+    private func refreshCoordText() {
+        guard let loc = effectiveLocation else { return }
+        latText = String(format: "%.6f", loc.coordinate.latitude)
+        lonText = String(format: "%.6f", loc.coordinate.longitude)
     }
 
     // MARK: 权限
@@ -394,7 +446,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             guard let self = self,
                   let p = self.target,
                   let ch = self.chGPS else { return }
-            guard let loc = self.lastLocation else {
+            guard let loc = self.effectiveLocation else {
                 self.append("还没有定位，先不发")
                 return
             }
@@ -431,6 +483,7 @@ extension AppModel: CLLocationManagerDelegate {
         guard let loc = locations.last else { return }
         lastLocation = loc
         DispatchQueue.main.async {
+            guard !self.manualMode else { return }
             self.latText = String(format: "%.6f", loc.coordinate.latitude)
             self.lonText = String(format: "%.6f", loc.coordinate.longitude)
         }
