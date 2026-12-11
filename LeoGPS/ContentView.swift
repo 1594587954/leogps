@@ -30,22 +30,33 @@ struct ContentView: View {
             .pickerStyle(.segmented)
 
             if model.manualMode {
-                MapPicker(coord: $model.manualCoord) { c in
-                    model.pickManual(c)
+                ZStack {
+                    MapPicker(coord: $model.manualCoord,
+                              onPick: { c in model.pickManual(c) },
+                              onCenterChange: { c in model.mapCenter = c })
+                        .frame(height: 190)
+                        .cornerRadius(10)
+                    MapCrosshair()
                 }
-                .frame(height: 180)
-                .cornerRadius(10)
+                .frame(height: 190)
 
                 HStack(spacing: 8) {
-                    Text("点地图任意位置即可选点")
+                    Text("拖动地图对准位置，点「用中心点」")
                         .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.45))
                     Spacer()
+                    Button("用中心点") { model.useMapCenter() }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.15, green: 0.55, blue: 0.95))
+                        .cornerRadius(7)
                     Button("用当前定位") { model.useCurrentAsManual() }
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 5)
                         .background(Color.white.opacity(0.14))
                         .cornerRadius(7)
                 }

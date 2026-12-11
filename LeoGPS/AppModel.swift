@@ -61,6 +61,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var permissionHint = ""
     @Published var manualMode = false
     @Published var manualCoord: CLLocationCoordinate2D?
+    /// 地图可视中心（拖动地图时更新），供「用中心点」按钮取值
+    @Published var mapCenter: CLLocationCoordinate2D?
 
     private var central: CBCentralManager?
     private var target: CBPeripheral?
@@ -97,6 +99,11 @@ final class AppModel: NSObject, ObservableObject {
             // 1.6 秒后模拟"在地图上点了一下"（深圳市民中心），用于自检写回链路
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
                 self?.pickManual(CLLocationCoordinate2D(latitude: 22.543099, longitude: 114.057868))
+            }
+            // 3.4 秒后再走一遍「用中心点」链路，验证不依赖点击手势的备选路径
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { [weak self] in
+                guard let self = self else { return }
+                if self.mapCenter != nil { self.useMapCenter() }
             }
         }
     }
@@ -183,6 +190,15 @@ final class AppModel: NSObject, ObservableObject {
             return
         }
         pickManual(loc.coordinate)
+    }
+
+    /// 用地图当前中心点作为发送坐标（拖动地图后点这个，不依赖点击手势）
+    func useMapCenter() {
+        guard let c = mapCenter else {
+            append("地图还没准备好，稍等")
+            return
+        }
+        pickManual(c)
     }
 
     private func refreshCoordText() {

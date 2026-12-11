@@ -5,6 +5,8 @@ import MapKit
 struct MapPicker: UIViewRepresentable {
     @Binding var coord: CLLocationCoordinate2D?
     var onPick: (CLLocationCoordinate2D) -> Void = { _ in }
+    /// 地图可视区中心变化时回调（配合中心准星使用，不依赖点击手势）
+    var onCenterChange: (CLLocationCoordinate2D) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -75,5 +77,32 @@ struct MapPicker: UIViewRepresentable {
             parent.coord = c
             parent.onPick(c)
         }
+
+        // 拖动地图时把中心点报出去，供「用中心点」按钮取值
+        func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
+            parent.onCenterChange(mapView.centerCoordinate)
+        }
+    }
+}
+
+/// 地图中心的十字准星（纯装饰，不吃触摸）
+struct MapCrosshair: View {
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.85), lineWidth: 1.5)
+                .frame(width: 22, height: 22)
+            Rectangle()
+                .fill(Color.white.opacity(0.85))
+                .frame(width: 1, height: 34)
+            Rectangle()
+                .fill(Color.white.opacity(0.85))
+                .frame(width: 34, height: 1)
+            Circle()
+                .fill(Color.red)
+                .frame(width: 5, height: 5)
+        }
+        .shadow(color: .black.opacity(0.5), radius: 2)
+        .allowsHitTesting(false)
     }
 }
