@@ -1,7 +1,7 @@
 import SwiftUI
 import MapKit
 
-/// 界面按 Nnzs 的路子来：浅色、地图打底、顶部搜索框、右侧竖排圆钮、底部白色卡片。
+/// 极简界面：地图打底 + 顶部搜索 + 右侧文字按钮 + 底部一张卡（状态/坐标/发送）。
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
@@ -18,6 +18,8 @@ struct ContentView: View {
             MapPicker(coord: $model.manualCoord,
                       focus: model.mapFocus,
                       focusToken: model.mapFocusToken,
+                      land: model.landCoord,
+                      landToken: model.landToken,
                       onPick: { c in model.pickManual(c) },
                       onCenterChange: { c in model.mapCenter = c })
                 .ignoresSafeArea()
@@ -26,6 +28,14 @@ struct ContentView: View {
 
             VStack(spacing: 0) {
                 searchBar
+                if !model.permissionHint.isEmpty {
+                    Text(model.permissionHint)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(red: 0.75, green: 0.35, blue: 0.1))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                }
                 if !model.searchResults.isEmpty || !model.searchHint.isEmpty {
                     searchPanel
                 }
@@ -34,13 +44,13 @@ struct ContentView: View {
 
             VStack(spacing: 10) {
                 Spacer(minLength: 0)
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Spacer()
-                    VStack(spacing: 10) {
-                        circleButton("scope", "定位") { locateMe() }
-                        circleButton("antenna.radiowaves.left.and.right", "重连") { model.restart() }
-                        circleButton("list.bullet.rectangle", "附近设备") { showDevices = true }
-                        circleButton("doc.text", "日志") { showLog = true }
+                    VStack(spacing: 8) {
+                        textButton("定位") { locateMe() }
+                        textButton("重连") { model.restart() }
+                        textButton("设备") { showDevices = true }
+                        textButton("日志") { showLog = true }
                     }
                 }
                 bottomCard
@@ -63,8 +73,6 @@ struct ContentView: View {
         } else if let c = model.lastKnownCoord {
             model.mapFocus = c
             model.mapFocusToken += 1
-        } else {
-            model.setManualMode(false)
         }
     }
 
@@ -76,7 +84,7 @@ struct ContentView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(ink.opacity(0.55))
-                TextField("搜索地点，或直接输入 23.1291,113.2644", text: $model.searchText)
+                TextField("搜地点或坐标", text: $model.searchText)
                     .font(.system(size: 14))
                     .foregroundColor(ink)
                     .submitLabel(.search)
@@ -111,16 +119,6 @@ struct ContentView: View {
             .background(Color.white)
             .cornerRadius(22)
             .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-
-            if !model.permissionHint.isEmpty {
-                Text(model.permissionHint)
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(red: 0.75, green: 0.35, blue: 0.1))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(Color(red: 1.0, green: 0.95, blue: 0.88))
-                    .cornerRadius(12)
-            }
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
@@ -131,7 +129,7 @@ struct ContentView: View {
             if model.searching {
                 HStack(spacing: 8) {
                     ProgressView().scaleEffect(0.8)
-                    Text("搜索中…").font(.system(size: 13)).foregroundColor(ink.opacity(0.6))
+                    Text("搜索中").font(.system(size: 13)).foregroundColor(ink.opacity(0.6))
                     Spacer()
                 }
                 .padding(12)
@@ -160,7 +158,7 @@ struct ContentView: View {
                                             .font(.system(size: 14, weight: .medium))
                                             .foregroundColor(ink)
                                             .lineLimit(1)
-                                        Text(String(format: "%.6f, %.6f", h.lat, h.lon) + "  " + h.subtitle)
+                                        Text(String(format: "%.6f, %.6f", h.lat, h.lon))
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundColor(ink.opacity(0.45))
                                             .lineLimit(1)
@@ -188,118 +186,59 @@ struct ContentView: View {
     // MARK: 底部卡片
 
     private var bottomCard: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 9) {
             HStack(spacing: 7) {
-                Circle().fill(dotColor).frame(width: 9, height: 9)
+                Circle().fill(dotColor).frame(width: 8, height: 8)
                 Text(model.state.rawValue)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(ink)
                 Spacer()
                 Text("已发 \(model.sentCount)")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(ink.opacity(0.45))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(ink.opacity(0.4))
             }
 
-            HStack(spacing: 6) {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 11))
-                    .foregroundColor(teal)
+            HStack(spacing: 8) {
                 Text(model.sendingText)
-                    .font(.system(size: 15, weight: .medium, design: .monospaced))
+                    .font(.system(size: 16, weight: .medium, design: .monospaced))
                     .foregroundColor(ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Spacer()
-            }
-
-            if model.manualMode {
-                HStack(spacing: 6) {
-                    Circle().fill(sysColor).frame(width: 7, height: 7)
-                    Text(model.sysSwitch.rawValue)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(sysColor)
-                    Spacer()
-                    if model.sysDelta >= 0 {
-                        Text(String(format: "差 %.0f 米", model.sysDelta))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(ink.opacity(0.4))
-                    }
-                }
-            }
-
-            Button {
-                model.geoFix.toggle()
-                model.applyCoordSysChange()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "globe.asia.australia")
-                        .font(.system(size: 10))
-                    Text(model.geoFix ? "国内坐标系已纠偏 · 点此改为原样直发"
-                                      : "坐标系原样直发 · 点此开启国内纠偏")
-                        .font(.system(size: 10))
-                    Spacer()
-                }
-                .foregroundColor(ink.opacity(0.4))
-            }
-            .buttonStyle(.plain)
-
-            // 旧尾插（串口透传）才会出现：通道不通时一键换下一个写通道
-            if model.legacyActive {                HStack(spacing: 6) {
-                    Image(systemName: "cable.connector")
-                        .font(.system(size: 11))
-                        .foregroundColor(ink.opacity(0.45))
-                    Text("旧尾插 \(model.legacyChannelName)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(ink.opacity(0.5))
-                    Spacer()
-                    Button {
-                        model.cycleLegacyChannel()
-                    } label: {
-                        Text("换通道")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(teal)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(teal.opacity(0.12))
-                            .cornerRadius(8)
-                    }
-                }
+                Text(model.sysSwitch.rawValue)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(sysColor)
             }
 
             Button {
                 model.useMapCenter()
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "location.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("用中心点发送")
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
-                .background(teal)
-                .cornerRadius(12)
+                Text("发送")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(teal)
+                    .cornerRadius(12)
             }
         }
-        .padding(14)
+        .padding(13)
         .background(Color.white)
         .cornerRadius(18)
         .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         .frame(maxWidth: .infinity)
     }
 
-    private func circleButton(_ icon: String, _ hint: String, action: @escaping () -> Void) -> some View {
+    private func textButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .medium))
-                .foregroundColor(ink.opacity(0.8))
-                .frame(width: 44, height: 44)
-                .background(Color.white)
-                .clipShape(Circle())
-                .shadow(color: .black.opacity(0.14), radius: 7, y: 2)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(ink.opacity(0.75))
+                .frame(width: 50, height: 32)
+                .background(Color.white.opacity(0.96))
+                .cornerRadius(9)
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
         }
-        .accessibilityLabel(hint)
     }
 
     // MARK: 日志页
@@ -307,13 +246,18 @@ struct ContentView: View {
     private var logSheet: some View {
         NavigationView {
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Button(model.verbose ? "详细 ✓" : "详细") { model.verbose.toggle() }
                         .font(.system(size: 12, weight: .medium))
                     Button(model.autoCopy ? "自动复制 ✓" : "自动复制") { model.autoCopy.toggle() }
                         .font(.system(size: 12, weight: .medium))
+                    Button(model.geoFix ? "纠偏 ✓" : "纠偏") {
+                        model.geoFix.toggle()
+                        model.applyCoordSysChange()
+                    }
+                    .font(.system(size: 12, weight: .medium))
                     Spacer()
-                    Button("复制日志") { model.copyLogToClipboard() }
+                    Button("复制") { model.copyLogToClipboard() }
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .foregroundColor(ink)
@@ -355,25 +299,21 @@ struct ContentView: View {
     private var deviceSheet: some View {
         NavigationView {
             List {
-                Section {
-                    ForEach(model.devices.sorted { $0.rssi > $1.rssi }) { d in
-                        Button {
-                            showDevices = false
-                            model.connectTo(d)
-                        } label: {
-                            HStack {
-                                Text(d.name.isEmpty ? "(无名)" : d.name)
-                                    .font(.system(size: 14, design: .monospaced))
-                                    .foregroundColor(ink)
-                                Spacer()
-                                Text("\(d.rssi) dBm")
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundColor(ink.opacity(0.45))
-                            }
+                ForEach(model.devices.sorted { $0.rssi > $1.rssi }) { d in
+                    Button {
+                        showDevices = false
+                        model.connectTo(d)
+                    } label: {
+                        HStack {
+                            Text(d.name.isEmpty ? "(无名)" : d.name)
+                                .font(.system(size: 14, design: .monospaced))
+                                .foregroundColor(ink)
+                            Spacer()
+                            Text("\(d.rssi) dBm")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(ink.opacity(0.45))
                         }
                     }
-                } footer: {
-                    Text("点一行即强制连接。Leo 走 21E1/32E1；LBS 旧尾插自动改用 FF00 系通道。")
                 }
             }
             .navigationTitle("附近设备 \(model.devices.count)")

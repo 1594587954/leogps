@@ -3,10 +3,13 @@ import MapKit
 
 /// 全屏可拖动地图：拖动即改中心点，点击也可直接选点。
 /// `focus/focusToken` 用于搜索命中后把视野飞过去（token 变了才移动）。
+/// `land/latToken` 用于「定位真的生效」时把地图挪过去 + 落点波纹动画。
 struct MapPicker: UIViewRepresentable {
     @Binding var coord: CLLocationCoordinate2D?
     var focus: CLLocationCoordinate2D? = nil
     var focusToken: Int = 0
+    var land: CLLocationCoordinate2D? = nil
+    var landToken: Int = 0
     var onPick: (CLLocationCoordinate2D) -> Void = { _ in }
     var onCenterChange: (CLLocationCoordinate2D) -> Void = { _ in }
 
@@ -36,6 +39,7 @@ struct MapPicker: UIViewRepresentable {
 
         context.coordinator.mapView = mv
         context.coordinator.lastFocusToken = focusToken
+        context.coordinator.lastLandToken = landToken
         return mv
     }
 
@@ -50,6 +54,12 @@ struct MapPicker: UIViewRepresentable {
                          animated: true)
         }
 
+        // 定位生效：地图滑过去 + 放大到街区级 + 落点波纹
+        if landToken != context.coordinator.lastLandToken, let c = land {
+            context.coordinator.lastLandToken = landToken
+            context.coordinator.drop(mv, at: c)
+        }
+
         let existing = mv.annotations.compactMap { $0 as? MKPointAnnotation }
         if !existing.isEmpty { mv.removeAnnotations(existing) }
     }
@@ -58,6 +68,7 @@ struct MapPicker: UIViewRepresentable {
         var parent: MapPicker
         weak var mapView: MKMapView?
         var lastFocusToken = 0
+        var lastLandToken = 0
 
         init(_ p: MapPicker) { parent = p }
 
@@ -77,6 +88,110 @@ struct MapPicker: UIViewRepresentable {
         func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
             parent.onCenterChange(mapView.centerCoordinate)
         }
+
+        /// 落点动画：先把地图挪过去（带过渡），再放一个扩散波纹 + 弹一下的点
+        func drop(_ mv: MKMapView, at c: CLLocationCoordinate2D) {
+            mv.removeAnnotations(mv.annotations.filter { $0 is LandMark })
+            let mark = LandMark(c)
+            mv.addAnnotation(mark)
+
+            // 街区级视野（约 1.2km），拖动过来时能明显看出"挪到了这里"
+            let currentMeters = mv.region.span.longitudeDelta * 111_000
+            let meters = min(max(currentMeters * 0.45, 900), 3_000)
+            mv.setRegion(MKCoordinateRegion(center: c,
+                                            latitudinalMeters: meters,
+                                            longitudinalMeters: meters),
+                         animated: true)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak mv] in
+                guard let mv = mv, mv.annotations.contains(where: { $0 === mark }) else { return }
+                mv.removeAnnotation(mark)
+            }
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            guard annotation is LandMark else { return nil }
+            let v = mapView.dequeueReusableAnnotationView(withIdentifier: LandMarkView.reuseID)
+                as? LandMarkView ?? LandMarkView(annotation: annotation, reuseIdentifier: LandMarkView.reuseID)
+            v.annotation = annotation
+            return v
+        }
+
+        func mapView(_ mapView: MKMapView, didAdd views: [MKAnnotationView]) {
+            for v in views where v is LandMarkView {
+                (v as? LandMarkView)?.play()
+            }
+        }
+    }
+}
+
+/// 落点标记（只用于动画，不是可点的兴趣点）
+final class LandMark: NSObject, MKAnnotation {
+    dynamic var coordinate: CLLocationCoordinate2D
+    init(_ c: CLLocationCoordinate2D) { coordinate = c }
+}
+
+/// 一圈扩散波纹 + 中间一个弹出来的实心点
+final class LandMarkView: MKAnnotationView {
+    static let reuseID = "landMark"
+    private let ring = CAShapeLayer()
+    private let dot = CAShapeLayer()
+    private let halo = CAShapeLayer()
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        frame = CGRect(x: 0, y: 0, width: 30, height: 30)
+        backgroundColor = .clear
+        canShowCallout = false
+        isUserInteractionEnabled = false
+        centerOffset = .zero
+
+        let teal = UIColor(red: 0.33, green: 0.75, blue: 0.81, alpha: 1)
+
+        halo.path = UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: 24, height: 24)).cgPath
+        halo.fillColor = UIColor.black.withAlphaComponent(0.18).cgColor
+        layer.addSublayer(halo)
+
+        ring.path = UIBezierPath(ovalIn: CGRect(x: 2, y: 2, width: 26, height: 26)).cgPath
+        ring.fillColor = UIColor.clear.cgColor
+        ring.strokeColor = teal.cgColor
+        ring.lineWidth = 3
+        layer.addSublayer(ring)
+
+        dot.path = UIBezierPath(ovalIn: CGRect(x: 8, y: 8, width: 14, height: 14)).cgPath
+        dot.fillColor = teal.cgColor
+        dot.strokeColor = UIColor.white.cgColor
+        dot.lineWidth = 2.5
+        layer.addSublayer(dot)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func play() {
+        ring.removeAllAnimations()
+        dot.removeAllAnimations()
+        halo.removeAllAnimations()
+
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 0.25
+        scale.toValue = 3.2
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 1.10
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.repeatCount = 2
+        ring.add(group, forKey: "ripple")
+
+        let pop = CASpringAnimation(keyPath: "transform.scale")
+        pop.fromValue = 0.2
+        pop.toValue = 1.0
+        pop.damping = 9
+        pop.initialVelocity = 7
+        pop.duration = 0.55
+        dot.add(pop, forKey: "pop")
     }
 }
 

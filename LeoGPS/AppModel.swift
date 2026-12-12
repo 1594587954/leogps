@@ -25,20 +25,20 @@ struct SeenDevice: Identifiable {
 }
 
 enum LinkState: String {
-    case idle = "未开始"
-    case scanning = "正在搜索尾插…"
-    case connecting = "连接中…"
-    case authing = "握手中…"
-    case running = "已连接 · 正在发送定位"
-    case waiting = "已断开 · 等待重连…"
+    case idle = "未连接"
+    case scanning = "搜索中"
+    case connecting = "连接中"
+    case authing = "握手中"
+    case running = "发送中"
+    case waiting = "重连中"
 }
 
 /// 系统定位是否真的被尾插接管（这是「别的 App / 地图也跟着变」的唯一证据）
 enum SysSwitch: String {
     case unknown = "待检测"
-    case checking = "检测中 · 等系统反馈"
-    case effective = "已接管 · 全部 App 生效"
-    case notEffective = "未接管 · 仍是真实位置"
+    case checking = "检测中"
+    case effective = "已接管"
+    case notEffective = "未接管"
 
     var isGreen: Bool { self == .effective }
     var isOrange: Bool { self == .notEffective }
@@ -220,6 +220,9 @@ final class AppModel: NSObject, ObservableObject {
     /// 地图要飞到的坐标（搜索命中时更新，token 变化才会真的移动，避免反复重置视野）
     @Published var mapFocus: CLLocationCoordinate2D?
     @Published var mapFocusToken = 0
+    /// 定位真正生效时，触发地图"挪过去 + 落点波纹"的动画
+    @Published var landCoord: CLLocationCoordinate2D?
+    @Published var landToken = 0
 
     struct PlaceHit: Identifiable, Equatable {
         let id = UUID()
@@ -242,6 +245,8 @@ final class AppModel: NSObject, ObservableObject {
     /// 可写的旧尾插通道按优先级排队（FF02 → FF03 → AE01 → 其它），逐个试
     private var legacyWriteCandidates: [LegacyChannel] = []
     private var legacyWriteIndex = 0
+    /// 旧尾插自动换通道的兜底任务
+    private var legacyFallback: DispatchWorkItem?
     /// 旧尾插提示（界面只在走旧协议时显示换通道按钮）
     @Published var legacyActive = false
     @Published var legacyChannelName = ""
@@ -327,6 +332,21 @@ final class AppModel: NSObject, ObservableObject {
             // 5 秒后跑一次「验真判定」自检：同一位置应判已接管，跨城市应判未接管
             DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
                 self?.previewSelfTest()
+            }
+        }
+
+        // 仅用于截图：把「定位生效」的挪过去动画跑一遍（-landPreview）
+        if ProcessInfo.processInfo.arguments.contains("-landPreview") {
+            manualMode = true
+            let c = CLLocationCoordinate2D(latitude: 23.113204, longitude: 113.263175)
+            manualCoord = c
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self = self else { return }
+                self.mapCenter = c
+                self.landCoord = c
+                self.landToken += 1
+                self.sysSwitch = .effective
+                NSLog("%@", "LEOGPS_GATE:LAND_PREVIEW_FIRED")
             }
         }
     }
@@ -555,6 +575,7 @@ final class AppModel: NSObject, ObservableObject {
         discoverWatchdog?.cancel(); discoverWatchdog = nil
         authFallback?.cancel(); authFallback = nil
         connectWatchdog?.cancel(); connectWatchdog = nil
+        legacyFallback?.cancel(); legacyFallback = nil
     }
 
     // MARK: 手动选点
@@ -738,6 +759,11 @@ final class AppModel: NSObject, ObservableObject {
         guard s != sysSwitch else { return }
         let was = sysSwitch
         sysSwitch = s
+        if s == .effective {
+            // 生效的这一刻给个明显的"挪过去"动画
+            landCoord = m
+            landToken += 1
+        }
         switch s {
         case .effective:
             append("✅ 系统定位已接管，其他地图也会显示新位置")
@@ -1185,6 +1211,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             authed = true      // 旧尾插没有握手，直接发
             gpsWriteType = (picked.write?.withoutResponse ?? false) ? .withoutResponse : .withResponse
             startGPS(peripheral)
+            scheduleLegacyFallback()   // 自动兼容：这条通道不通就静默换下一条
         }
     }
 
@@ -1197,12 +1224,9 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         return 4
     }
 
-    /// 换一个旧尾插写通道（界面上只在旧协议模式出现）
-    func cycleLegacyChannel() {
-        guard !legacyWriteCandidates.isEmpty else {
-            append("没有其它可写通道可选")
-            return
-        }
+    /// 换一个旧尾插写通道。silent = 自动兜底时只写详细日志，不打扰用户
+    func cycleLegacyChannel(silent: Bool = false) {
+        guard !legacyWriteCandidates.isEmpty else { return }
         legacyWriteIndex = (legacyWriteIndex + 1) % legacyWriteCandidates.count
         let c = legacyWriteCandidates[legacyWriteIndex]
         legacyWrite = legacyMap[c.uuid + "@" + c.service]
@@ -1210,8 +1234,28 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         legacyChannelName = "\(c.service)/\(c.uuid)"
         loggedMtu = false
         loggedLegacyFrame = false
-        append("旧尾插：改用 \(c.service)/\(c.uuid) 发送（\(c.withoutResponse ? "无响应" : "有响应")写）")
+        if silent {
+            appendDetail("旧尾插 20 秒无回传，自动改用 \(c.service)/\(c.uuid)")
+        } else {
+            append("旧尾插：改用 \(c.service)/\(c.uuid) 发送")
+        }
         sendOneFrame(forceLog: true)
+    }
+
+    /// 旧尾插自动兼容：静默看 20 秒，上行一直没回传就自动换下一个写通道
+    private func scheduleLegacyFallback() {
+        legacyFallback?.cancel()
+        guard legacyWriteCandidates.count > 1 else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            guard self.legacyWrite != nil, self.target != nil, self.timer != nil else { return }
+            // 已经生效 或 上行有回传 → 当前通道是对的，别再乱换
+            guard self.legacyRxCount == 0, !self.sysSwitch.isGreen else { return }
+            self.cycleLegacyChannel(silent: true)
+            self.scheduleLegacyFallback()
+        }
+        legacyFallback = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
     }
 
     private func handshakeOnce(_ peripheral: CBPeripheral) {
