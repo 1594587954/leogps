@@ -1,327 +1,369 @@
 import SwiftUI
 import MapKit
 
+/// 界面按 Nnzs 的路子来：浅色、地图打底、顶部搜索框、右侧竖排圆钮、底部白色卡片。
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var showLog = false
+    @State private var showDevices = false
+    @FocusState private var searchFocused: Bool
+
+    private let teal = Color(red: 0.33, green: 0.75, blue: 0.81)
+    private let ink = Color(red: 0.11, green: 0.13, blue: 0.15)
+
     var body: some View {
-        VStack(spacing: 10) {
-            modeCard
-            statusCard
-            coordCard
-            hintCard
-            deviceCard
-            logCard
+        ZStack {
+            MapPicker(coord: $model.manualCoord,
+                      focus: model.mapFocus,
+                      focusToken: model.mapFocusToken,
+                      onPick: { c in model.pickManual(c) },
+                      onCenterChange: { c in model.mapCenter = c })
+                .ignoresSafeArea()
+
+            MapCrosshair()
+
+            VStack(spacing: 0) {
+                searchBar
+                if !model.searchResults.isEmpty || !model.searchHint.isEmpty {
+                    searchPanel
+                }
+                Spacer(minLength: 0)
+            }
+
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                HStack(alignment: .bottom, spacing: 10) {
+                    bottomCard
+                    VStack(spacing: 10) {
+                        circleButton("scope", "定位") { locateMe() }
+                        circleButton("antenna.radiowaves.left.and.right", "设备") { model.restart() }
+                        circleButton("list.bullet.rectangle", "设备列表") { showDevices = true }
+                        circleButton("doc.text", "日志") { showLog = true }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
         }
-        .padding(16)
-        .background(Color(red: 0.07, green: 0.08, blue: 0.10).ignoresSafeArea())
+        .background(Color(red: 0.95, green: 0.96, blue: 0.97))
+        .sheet(isPresented: $showLog) { logSheet }
+        .sheet(isPresented: $showDevices) { deviceSheet }
         .onChange(of: scenePhase) { phase in
-            // 切走 App（比如去微信）时，剪贴板里就是最新日志
             if phase != .active { model.appDidEnterBackground() }
         }
     }
 
-    // MARK: 定位来源
-    private var modeCard: some View {
-        VStack(spacing: 10) {
-            Picker("", selection: Binding(
-                get: { model.manualMode },
-                set: { model.setManualMode($0) }
-            )) {
-                Text("跟随手机定位").tag(false)
-                Text("手动选点").tag(true)
-            }
-            .pickerStyle(.segmented)
+    private func locateMe() {
+        if let c = model.manualMode ? model.manualCoord : nil {
+            model.mapFocus = c
+            model.mapFocusToken += 1
+        } else if let c = model.lastKnownCoord {
+            model.mapFocus = c
+            model.mapFocusToken += 1
+        } else {
+            model.setManualMode(false)
+        }
+    }
 
-            if model.manualMode {
-                MapPicker(coord: $model.manualCoord,
-                          onPick: { c in model.pickManual(c) },
-                          onCenterChange: { c in model.mapCenter = c })
-                    .frame(height: 200)
-                    .cornerRadius(10)
-                    .overlay(MapCrosshair())
-                    .overlay(alignment: .bottomLeading) {
-                        Text("拖动地图对准位置")
-                            .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.92))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.55))
-                            .cornerRadius(5)
-                            .padding(6)
-                            .allowsHitTesting(false)
+    // MARK: 顶部搜索
+
+    private var searchBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(ink.opacity(0.55))
+                TextField("搜索地点，或直接输入 23.1291,113.2644", text: $model.searchText)
+                    .font(.system(size: 14))
+                    .foregroundColor(ink)
+                    .submitLabel(.search)
+                    .focused($searchFocused)
+                    .onSubmit { model.search() }
+                if !model.searchText.isEmpty {
+                    Button {
+                        model.searchText = ""
+                        model.searchResults = []
+                        model.searchHint = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(ink.opacity(0.3))
                     }
-
-                HStack(spacing: 8) {
-                    Button("用中心点") { model.useMapCenter() }
+                }
+                Button {
+                    searchFocused = false
+                    model.search()
+                } label: {
+                    Text("搜索")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Color(red: 0.15, green: 0.55, blue: 0.95))
-                        .cornerRadius(8)
-                    Button("用当前定位") { model.useCurrentAsManual() }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Color.white.opacity(0.14))
-                        .cornerRadius(8)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(teal)
+                        .cornerRadius(13)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color.white)
+            .cornerRadius(22)
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+
+            if !model.permissionHint.isEmpty {
+                Text(model.permissionHint)
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(red: 0.75, green: 0.35, blue: 0.1))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(red: 1.0, green: 0.95, blue: 0.88))
+                    .cornerRadius(12)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+    }
+
+    private var searchPanel: some View {
+        VStack(spacing: 0) {
+            if model.searching {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.8)
+                    Text("搜索中…").font(.system(size: 13)).foregroundColor(ink.opacity(0.6))
                     Spacer()
                 }
-            }
-        }
-        .padding(14)
-        .background(Color.white.opacity(0.06))
-        .cornerRadius(12)
-    }
-
-    private var statusCard: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 10, height: 10)
-                Text(model.state.rawValue)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
-                Spacer()
-                Text("已发 \(model.sentCount)")
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.55))
-            }
-            HStack {
-                Text("设备")
+                .padding(12)
+            } else if model.searchResults.isEmpty {
+                Text(model.searchHint)
                     .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.45))
-                Text(model.deviceName)
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.85))
-                Spacer()
-                Button(model.state == .idle ? "开始" : "重连") {
-                    model.restart()
-                }
-                .font(.system(size: 13, weight: .medium))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.12))
-                .cornerRadius(7)
-            }
-        }
-        .padding(14)
-        .background(Color.white.opacity(0.06))
-        .cornerRadius(12)
-    }
-
-    // MARK: 附近设备（点一行强制连接，绕开名称匹配）
-    private var deviceCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("附近设备 \(model.devices.count)")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.5))
-                Spacer()
-                Text("点一行即强制连接")
-                    .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.35))
-            }
-            if model.devices.isEmpty {
-                Text("扫描中…")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.35))
-                    .padding(.vertical, 2)
+                    .foregroundColor(ink.opacity(0.55))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
             } else {
-                ForEach(Array(model.devices.sorted { $0.rssi > $1.rssi }.prefix(3))) { d in
-                    Button {
-                        model.connectTo(d)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(d.name.isEmpty ? "(无名)" : d.name)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.9))
-                            Text("\(d.rssi)dBm")
-                                .font(.system(size: 10))
-                                .foregroundColor(.white.opacity(0.4))
-                            Spacer()
-                            Text("连接")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(Color(red: 0.35, green: 0.68, blue: 1.0))
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(model.searchResults) { h in
+                            Button {
+                                searchFocused = false
+                                model.applySearchResult(h)
+                                model.searchResults = []
+                                model.searchHint = ""
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "mappin.circle.fill")
+                                        .font(.system(size: 17))
+                                        .foregroundColor(teal)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(h.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundColor(ink)
+                                            .lineLimit(1)
+                                        Text(String(format: "%.6f, %.6f", h.lat, h.lon) + "  " + h.subtitle)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundColor(ink.opacity(0.45))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .contentShape(Rectangle())
+                            }
+                            Divider().padding(.leading, 40)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.05))
-                        .cornerRadius(6)
                     }
                 }
+                .frame(maxHeight: 250)
             }
         }
-        .padding(12)
-        .background(Color.white.opacity(0.06))
-        .cornerRadius(12)
+        .background(Color.white)
+        .cornerRadius(16)
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
     }
 
-    private var coordCard: some View {
-        VStack(spacing: 8) {
-            row("纬度", model.latText)
-            row("经度", model.lonText)
-            Divider().background(Color.white.opacity(0.08))
-            HStack {
-                Text("正在发送")
-                    .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.45))
+    // MARK: 底部卡片
+
+    private var bottomCard: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Circle().fill(dotColor).frame(width: 9, height: 9)
+                Text(model.state.rawValue)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(ink)
                 Spacer()
-                Text(model.sendingText)
-                    .font(.system(size: 14, design: .monospaced))
-                    .foregroundColor(Color(red: 0.3, green: 0.85, blue: 0.5))
+                Text("已发 \(model.sentCount)")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(ink.opacity(0.45))
             }
+
+            HStack(spacing: 6) {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 11))
+                    .foregroundColor(teal)
+                Text(model.sendingText)
+                    .font(.system(size: 15, weight: .medium, design: .monospaced))
+                    .foregroundColor(ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer()
+            }
+
             if model.manualMode {
-                Divider().background(Color.white.opacity(0.08))
                 HStack(spacing: 6) {
-                    Text("系统定位")
-                        .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.45))
-                    Spacer()
-                    Circle()
-                        .fill(sysColor)
-                        .frame(width: 7, height: 7)
+                    Circle().fill(sysColor).frame(width: 7, height: 7)
                     Text(model.sysSwitch.rawValue)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(sysColor)
-                }
-                if model.sysDelta >= 0 {
-                    HStack {
-                        Text("系统位置与手选点相差")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.35))
-                        Spacer()
-                        Text(String(format: "%.0f 米", model.sysDelta))
+                    Spacer()
+                    if model.sysDelta >= 0 {
+                        Text(String(format: "差 %.0f 米", model.sysDelta))
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.5))
+                            .foregroundColor(ink.opacity(0.4))
                     }
                 }
             }
-            if model.writeFail > 0 {
-                HStack {
-                    Text("蓝牙写入失败")
-                        .font(.system(size: 11))
-                        .foregroundColor(.orange.opacity(0.9))
-                    Spacer()
-                    Text("\(model.writeFail) 次")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.orange.opacity(0.9))
+
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(
+                    get: { model.manualMode },
+                    set: { model.setManualMode($0) }
+                )) {
+                    Text("跟随手机").tag(false)
+                    Text("手动选点").tag(true)
                 }
+                .pickerStyle(.segmented)
+
+                Button {
+                    model.useMapCenter()
+                } label: {
+                    Text("用中心点")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(teal)
+                        .cornerRadius(10)
+                }
+                .fixedSize()
             }
         }
         .padding(14)
-        .background(Color.white.opacity(0.06))
-        .cornerRadius(12)
+        .background(Color.white)
+        .cornerRadius(18)
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        .frame(maxWidth: .infinity)
     }
 
-    @ViewBuilder
-    private var hintCard: some View {
-        if !model.permissionHint.isEmpty {
-            Text(model.permissionHint)
-                .font(.system(size: 12))
-                .foregroundColor(.orange.opacity(0.9))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(Color.orange.opacity(0.12))
-                .cornerRadius(10)
+    private func circleButton(_ icon: String, _ hint: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundColor(ink.opacity(0.8))
+                .frame(width: 44, height: 44)
+                .background(Color.white)
+                .clipShape(Circle())
+                .shadow(color: .black.opacity(0.14), radius: 7, y: 2)
         }
+        .accessibilityLabel(hint)
     }
 
-    private var logCard: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 7) {
-                Text("日志")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.5))
+    // MARK: 日志页
+
+    private var logSheet: some View {
+        NavigationView {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(model.verbose ? "详细 ✓" : "详细") { model.verbose.toggle() }
+                        .font(.system(size: 12, weight: .medium))
+                    Button(model.autoCopy ? "自动复制 ✓" : "自动复制") { model.autoCopy.toggle() }
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Button("复制日志") { model.copyLogToClipboard() }
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(ink)
+                .padding(.horizontal, 14)
+
                 if !model.copyTip.isEmpty {
                     Text(model.copyTip)
-                        .font(.system(size: 10))
-                        .foregroundColor(Color(red: 0.3, green: 0.85, blue: 0.5))
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(red: 0.2, green: 0.6, blue: 0.35))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
                 }
-                Spacer()
-                Button(model.verbose ? "详细 ✓" : "详细") {
-                    model.verbose.toggle()
-                }
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.white.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(model.verbose ? 0.16 : 0.06))
-                .cornerRadius(6)
-                Button(model.autoCopy ? "自动 ✓" : "自动") {
-                    model.autoCopy.toggle()
-                }
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.white.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(model.autoCopy ? 0.16 : 0.06))
-                .cornerRadius(6)
-                Button("复制日志") { model.copyLogToClipboard() }
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color(red: 0.15, green: 0.55, blue: 0.95))
-                    .cornerRadius(6)
-            }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(model.logLines.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.6))
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(model.logLines.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(ink.opacity(0.75))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
+                        .padding(14)
                     }
-                    .padding(10)
-                }
-                .frame(maxHeight: .infinity)
-                .background(Color.black.opacity(0.35))
-                .cornerRadius(12)
-                .onChange(of: model.logLines.count) { count in
-                    if count > 0 {
-                        proxy.scrollTo(count - 1, anchor: .bottom)
+                    .onChange(of: model.logLines.count) { count in
+                        if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
                     }
                 }
             }
-            .frame(maxHeight: .infinity)
+            .background(Color(red: 0.96, green: 0.97, blue: 0.98))
+            .navigationTitle("日志")
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .frame(maxHeight: .infinity)
     }
 
-    private func row(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 13))
-                .foregroundColor(.white.opacity(0.45))
-            Spacer()
-            Text(value)
-                .font(.system(size: 15, design: .monospaced))
-                .foregroundColor(.white.opacity(0.92))
+    // MARK: 附近设备
+
+    private var deviceSheet: some View {
+        NavigationView {
+            List {
+                Section {
+                    ForEach(model.devices.sorted { $0.rssi > $1.rssi }) { d in
+                        Button {
+                            showDevices = false
+                            model.connectTo(d)
+                        } label: {
+                            HStack {
+                                Text(d.name.isEmpty ? "(无名)" : d.name)
+                                    .font(.system(size: 14, design: .monospaced))
+                                    .foregroundColor(ink)
+                                Spacer()
+                                Text("\(d.rssi) dBm")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(ink.opacity(0.45))
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("点一行即强制连接。Leo 走 21E1/32E1；LBS 旧尾插自动改用 FF00 系通道。")
+                }
+            }
+            .navigationTitle("附近设备 \(model.devices.count)")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 
     private var sysColor: Color {
         switch model.sysSwitch {
-        case .effective: return Color(red: 0.2, green: 0.85, blue: 0.45)
-        case .notEffective: return Color(red: 0.95, green: 0.55, blue: 0.2)
-        case .unknown: return Color.white.opacity(0.4)
+        case .effective: return Color(red: 0.13, green: 0.62, blue: 0.36)
+        case .notEffective: return Color(red: 0.87, green: 0.45, blue: 0.13)
+        case .checking: return Color(red: 0.45, green: 0.55, blue: 0.62)
+        case .unknown: return Color(red: 0.6, green: 0.63, blue: 0.66)
         }
     }
 
     private var dotColor: Color {
         switch model.state {
-        case .running: return Color(red: 0.2, green: 0.85, blue: 0.45)
-        case .scanning, .connecting, .authing: return Color(red: 0.95, green: 0.75, blue: 0.2)
-        case .waiting: return Color(red: 0.95, green: 0.45, blue: 0.2)
-        case .idle: return Color.white.opacity(0.3)
+        case .running: return Color(red: 0.13, green: 0.62, blue: 0.36)
+        case .scanning, .connecting, .authing: return Color(red: 0.93, green: 0.68, blue: 0.15)
+        case .waiting: return Color(red: 0.87, green: 0.45, blue: 0.13)
+        case .idle: return Color(red: 0.7, green: 0.72, blue: 0.75)
         }
     }
 }

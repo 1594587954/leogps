@@ -35,8 +35,33 @@ enum LinkState: String {
 /// 系统定位是否真的被尾插接管（这是「别的 App / 地图也跟着变」的唯一证据）
 enum SysSwitch: String {
     case unknown = "待检测"
+    case checking = "检测中 · 等系统反馈"
     case effective = "已接管 · 全部 App 生效"
     case notEffective = "未接管 · 仍是真实位置"
+
+    var isGreen: Bool { self == .effective }
+    var isOrange: Bool { self == .notEffective }
+}
+
+/// 旧尾插（LBS）不暴露 32E1/21E1，走 FF00 系特征。
+/// 这里把「挑哪个特征写、订哪个通知」抽成纯函数，方便脱离蓝牙单测。
+struct LegacyChannel: Equatable {
+    let uuid: String      // 8 位短 UUID，大写
+    let service: String
+    let canWrite: Bool
+    let canNotify: Bool
+    let withoutResponse: Bool
+}
+
+enum LegacyPick {
+    /// 写通道优先 FF01，其次任一可写特征；通知优先 FF02，其次任一可通知特征
+    static func pick(_ list: [LegacyChannel]) -> (write: LegacyChannel?, notify: LegacyChannel?) {
+        let writable = list.filter { $0.canWrite }
+        let notifyable = list.filter { $0.canNotify }
+        let write = writable.first { $0.uuid.hasSuffix("FF01") } ?? writable.first
+        let notify = notifyable.first { $0.uuid.hasSuffix("FF02") } ?? notifyable.first
+        return (write, notify)
+    }
 }
 
 // MARK: - NMEA 组帧
@@ -95,11 +120,38 @@ final class AppModel: NSObject, ObservableObject {
     /// 写入失败次数（帧被蓝牙层拒收时会涨，这是排查"发了但没生效"的关键数字）
     @Published var writeFail = 0
 
+    // MARK: 地图搜索
+    @Published var searchText = ""
+    @Published var searchResults: [PlaceHit] = []
+    @Published var searching = false
+    @Published var searchHint = ""
+    /// 地图要飞到的坐标（搜索命中时更新，token 变化才会真的移动，避免反复重置视野）
+    @Published var mapFocus: CLLocationCoordinate2D?
+    @Published var mapFocusToken = 0
+
+    struct PlaceHit: Identifiable, Equatable {
+        let id = UUID()
+        let title: String
+        let subtitle: String
+        let lat: Double
+        let lon: Double
+    }
+
     private var central: CBCentralManager?
     private var target: CBPeripheral?
     private var chAuthWrite: CBCharacteristic?
     private var chAuthNotify: CBCharacteristic?
     private var chGPS: CBCharacteristic?
+    /// 旧尾插（FF00 系）的写 / 通知通道
+    private var legacyWrite: CBCharacteristic?
+    private var legacyNotify: CBCharacteristic?
+    private var legacyChannels: [LegacyChannel] = []
+    private var legacyMap: [String: CBCharacteristic] = [:]
+    private var pendingServices = 0
+    private var finishedDiscovery = false
+    private var handshakeSent = false
+    private var notifiedOnce = Set<UUID>()
+    private var legacyUuidDump = ""
     private var gpsWriteType: CBCharacteristicWriteType = .withResponse
     private var authed = false
     private var timer: Timer?
@@ -190,19 +242,52 @@ final class AppModel: NSObject, ObservableObject {
 
     private func runMockScenario() {
         append("【模拟】无实物尾插：内置模拟尾插按真机协议应答，开始两轮自检")
+        let logic = logicSelftest()
         mockPass(index: 1, maxWrite: 185) { [weak self] ok1 in
             guard let self = self else { return }
             self.mockPass(index: 2, maxWrite: 20) { ok2 in
-                let pass = ok1 && ok2
+                let pass = ok1 && ok2 && logic
                 let m = self.mock
                 self.append(pass
-                    ? "【模拟】自检通过：握手 + 138 字节帧完整 ✓"
+                    ? "【模拟】自检通过：握手 + 138 字节帧完整 + 旧尾插选道 + 搜索坐标解析 ✓"
                     : "【模拟】自检失败，看上面断在哪一步")
                 let marker = "LEOGPS_GATE:MOCK_\(pass ? "PASS" : "FAIL") p1=\(ok1 ? 1 : 0) p2=\(ok2 ? 1 : 0) frames=\(m?.frames ?? 0) bad=\(m?.badFrames ?? 0) chunks=\(m?.chunks ?? 0)"
                 NSLog("%@", marker)
                 self.copyLogToClipboard(silent: true)
             }
         }
+    }
+
+    /// 不碰蓝牙的纯逻辑自检：旧尾插特征挑选 + 搜索坐标解析
+    private func logicSelftest() -> Bool {
+        // 旧尾插：FF00 服务下 FF01 可写、FF02 可通知，另有一个噪声特征
+        let cands = [
+            LegacyChannel(uuid: "FF01", service: "FF00", canWrite: true, canNotify: false, withoutResponse: true),
+            LegacyChannel(uuid: "FF02", service: "FF00", canWrite: false, canNotify: true, withoutResponse: false),
+            LegacyChannel(uuid: "FF03", service: "FF00", canWrite: true, canNotify: true, withoutResponse: false)
+        ]
+        let picked = LegacyPick.pick(cands)
+        let legacyOK = picked.write?.uuid == "FF01" && picked.notify?.uuid == "FF02"
+
+        // 只有噪声特征时也不能崩，得挑出能用的
+        let noise = [
+            LegacyChannel(uuid: "2A00", service: "1800", canWrite: false, canNotify: true, withoutResponse: false),
+            LegacyChannel(uuid: "FFE1", service: "FFE0", canWrite: true, canNotify: true, withoutResponse: false)
+        ]
+        let p2 = LegacyPick.pick(noise)
+        let noiseOK = p2.write?.uuid == "FFE1" && p2.notify?.uuid == "2A00"
+
+        let coordOK = AppModel.parseCoord("23.1291,113.2644") != nil
+            && AppModel.parseCoord("23.1291 113.2644") != nil
+            && AppModel.parseCoord("广州塔") == nil
+            && AppModel.parseCoord("200,300") == nil
+
+        append("自检 旧尾插选道 \(legacyOK ? "通过" : "失败")（期望 FF00/FF01 + FF00/FF02）")
+        append("自检 兜底选道 \(noiseOK ? "通过" : "失败")（期望 FFE0/FFE1 写、1800/2A00 通知）")
+        append("自检 坐标解析 \(coordOK ? "通过" : "失败")")
+        NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK ? "PASS" : "FAIL")")
+        NSLog("%@", "LEOGPS_GATE:SEARCH_\(coordOK ? "PASS" : "FAIL")")
+        return legacyOK && noiseOK && coordOK
     }
 
     /// 跑一轮：模拟尾插回 authSuc → App 进入 1Hz 发帧 → 检查帧数/完整性
@@ -294,6 +379,15 @@ final class AppModel: NSObject, ObservableObject {
         chAuthWrite = nil
         chAuthNotify = nil
         chGPS = nil
+        legacyWrite = nil
+        legacyNotify = nil
+        legacyChannels = []
+        legacyMap = [:]
+        pendingServices = 0
+        finishedDiscovery = false
+        handshakeSent = false
+        notifiedOnce = []
+        loggedMtu = false
         checkedMissing = false
     }
 
@@ -314,6 +408,9 @@ final class AppModel: NSObject, ObservableObject {
         return lastLocation
     }
 
+    /// 手机上最后一次真实定位（供「定位」按钮把地图飞回去）
+    var lastKnownCoord: CLLocationCoordinate2D? { lastLocation?.coordinate }
+
     func setManualMode(_ on: Bool) {
         manualMode = on
         if on {
@@ -325,7 +422,7 @@ final class AppModel: NSObject, ObservableObject {
         sysSwitch = .unknown
         sysDelta = -1
         refreshCoordText()
-        DispatchQueue.main.async { self.evaluateSystemSwitch() }
+        DispatchQueue.main.async { self.evaluateSystemSwitch(immediate: true) }
         sendBurst()
     }
 
@@ -337,7 +434,7 @@ final class AppModel: NSObject, ObservableObject {
         sysDelta = -1
         refreshCoordText()
         append(String(format: "手选坐标 %.6f, %.6f", c.latitude, c.longitude))
-        DispatchQueue.main.async { self.evaluateSystemSwitch() }
+        DispatchQueue.main.async { self.evaluateSystemSwitch(immediate: true) }
         sendBurst()
     }
 
@@ -358,24 +455,108 @@ final class AppModel: NSObject, ObservableObject {
         pickManual(c)
     }
 
+    // MARK: 地图搜索
+
+    /// 支持两种输入：`23.1291,113.2644` 直接解析成坐标；其它当地名搜 Apple 地图 POI
+    func search() {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+
+        if let c = AppModel.parseCoord(q) {
+            let hit = PlaceHit(title: String(format: "%.6f, %.6f", c.latitude, c.longitude),
+                               subtitle: "坐标", lat: c.latitude, lon: c.longitude)
+            searchResults = [hit]
+            searchHint = "已识别为坐标"
+            applySearchResult(hit)
+            return
+        }
+
+        searching = true
+        searchHint = "搜索中…"
+        searchResults = []
+        let req = MKLocalSearch.Request()
+        req.naturalLanguageQuery = q
+        // 优先在当前位置附近找，找不到再全国范围
+        if let c = lastLocation?.coordinate ?? manualCoord {
+            req.region = MKCoordinateRegion(center: c, latitudinalMeters: 60_000, longitudinalMeters: 60_000)
+        }
+        MKLocalSearch(request: req).start { [weak self] resp, err in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.searching = false
+                if let err = err {
+                    self.searchHint = "搜索失败：\(err.localizedDescription)"
+                    return
+                }
+                let items = (resp?.mapItems ?? []).prefix(12).map { it -> PlaceHit in
+                    let c = it.placemark.coordinate
+                    let sub = [it.placemark.locality, it.placemark.subLocality, it.placemark.thoroughfare]
+                        .compactMap { $0 }.joined(separator: " ")
+                    return PlaceHit(title: it.name ?? "未命名", subtitle: sub, lat: c.latitude, lon: c.longitude)
+                }
+                self.searchResults = Array(items)
+                self.searchHint = items.isEmpty ? "没搜到，换个关键词试试" : "\(items.count) 个结果"
+            }
+        }
+    }
+
+    /// 选中搜索结果：飞到该点 + 直接作为发送坐标
+    func applySearchResult(_ h: PlaceHit) {
+        let c = CLLocationCoordinate2D(latitude: h.lat, longitude: h.lon)
+        mapFocus = c
+        mapFocusToken += 1
+        mapCenter = c
+        pickManual(c)
+        append("搜索选点 \(h.title) → \(String(format: "%.6f, %.6f", h.lat, h.lon))")
+    }
+
+    /// "23.1291,113.2644" / "23.1291 113.2644" / 带方向的写法
+    static func parseCoord(_ s: String) -> CLLocationCoordinate2D? {
+        let t = s.replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: " ", with: ",")
+            .replacingOccurrences(of: "；", with: ",")
+        let parts = t.split(separator: ",").map { String($0) }.filter { !$0.isEmpty }
+        guard parts.count == 2,
+              let a = Double(parts[0]), let b = Double(parts[1]),
+              abs(a) <= 90, abs(b) <= 180 else { return nil }
+        return CLLocationCoordinate2D(latitude: a, longitude: b)
+    }
+
     /// 用最近一次系统定位采样，判断系统定位有没有被尾插接管
-    private func evaluateSystemSwitch() {
+    ///
+    /// `immediate = true` 表示「刚改完坐标，手里只有改之前的旧采样」。
+    /// 这种旧采样差得远是正常的（新坐标还没生效），不能据此宣告"未接管"，
+    /// 否则界面上会出现「未接管 → 已接管」的打脸跳变。
+    private func evaluateSystemSwitch(immediate: Bool = false) {
         guard manualMode, let m = manualCoord, let loc = lastLocation else { return }
         let target = CLLocation(latitude: m.latitude, longitude: m.longitude)
         let d = target.distance(from: loc)
         sysDelta = d
-        // 25 米内算已接管；60 米外才算未接管（中间是灰区，防抖）
+
         let s: SysSwitch
-        if d < 25 { s = .effective }
-        else if d > 60 { s = .notEffective }
-        else { s = sysSwitch }
-        if s != sysSwitch {
-            sysSwitch = s
-            if s == .effective {
-                append("✅ 系统定位已接管，其他地图也会显示新位置")
-            } else {
-                append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
-            }
+        if d < 25 {
+            s = .effective
+        } else if immediate {
+            // 旧采样不足为凭，等系统真正投递新位置再下结论
+            s = sysSwitch.isGreen ? .effective : .checking
+        } else if d > 60 {
+            s = .notEffective
+        } else {
+            s = sysSwitch == .unknown ? .checking : sysSwitch
+        }
+
+        guard s != sysSwitch else { return }
+        let was = sysSwitch
+        sysSwitch = s
+        switch s {
+        case .effective:
+            append("✅ 系统定位已接管，其他地图也会显示新位置")
+        case .notEffective:
+            append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
+        case .checking:
+            if was == .effective { append("等待系统反馈…") }
+        case .unknown:
+            break
         }
     }
 
@@ -698,6 +879,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         append("发现服务 \(services.count) 个")
         appendDetail("服务列表：\(services.map { $0.uuid.uuidString }.joined(separator: " | "))")
+        pendingServices = services.count
+        finishedDiscovery = false
         for s in services {
             peripheral.discoverCharacteristics(nil, for: s)
         }
@@ -706,11 +889,16 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
+        if pendingServices > 0 { pendingServices -= 1 }
         if let e = error {
             append("服务 \(service.uuid.uuidString) 特征失败：\(e.localizedDescription)")
+            if pendingServices == 0 { finishDiscovery(peripheral) }
             return
         }
-        guard let chars = service.characteristics, !chars.isEmpty else { return }
+        guard let chars = service.characteristics, !chars.isEmpty else {
+            if pendingServices == 0 { finishDiscovery(peripheral) }
+            return
+        }
         let shortChars = chars.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
         appendDetail("特征 \(String(service.uuid.uuidString.prefix(8)))：\(shortChars)")
 
@@ -722,37 +910,83 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                 chGPS = c
                 gpsWriteType = c.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
             }
+            // 旧尾插没有 21E1/32E1，先把所有可写/可通知特征收进候选池
+            // （Leo 新协议自己的特征要排除，否则会拿握手通道当 GPS 通道写帧）
+            let isLeoChar = u.contains(Leo.chAuthWriteKey) || u.contains(Leo.chAuthNotifyKey) || u.contains(Leo.chGPSKey)
+            if !isLeoChar {
+                let ch = LegacyChannel(uuid: String(u.prefix(8)),
+                                       service: String(service.uuid.uuidString.uppercased().prefix(8)),
+                                       canWrite: c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse),
+                                       canNotify: c.properties.contains(.notify) || c.properties.contains(.indicate),
+                                       withoutResponse: c.properties.contains(.writeWithoutResponse))
+                if ch.canWrite || ch.canNotify, !legacyChannels.contains(where: { $0.uuid == ch.uuid && $0.service == ch.service }) {
+                    legacyChannels.append(ch)
+                    legacyMap[ch.uuid + "@" + ch.service] = c
+                }
+            }
         }
 
-        if let notify = chAuthNotify, !notify.isNotifying {
-            peripheral.setNotifyValue(true, for: notify)
-            append("已订阅 \(String(notify.uuid.uuidString.prefix(8))) 通知")
-        }
+        subscribeIfNeeded(peripheral, chAuthNotify)
 
         if chAuthWrite != nil && !authed {
-            handshake(peripheral)
+            handshakeOnce(peripheral)
         }
         if authed { startGPS(peripheral) }
 
-        checkMissingChannels(peripheral)
+        if pendingServices == 0 { finishDiscovery(peripheral) }
     }
 
-    /// 特征发现完后 1.2 秒检查一次：缺哪个通道，明确告诉用户
-    private func checkMissingChannels(_ peripheral: CBPeripheral) {
-        guard !checkedMissing else { return }
+    private func subscribeIfNeeded(_ peripheral: CBPeripheral, _ c: CBCharacteristic?) {
+        guard let c = c, !notifiedOnce.contains(c.uuid) else { return }
+        notifiedOnce.insert(c.uuid)
+        peripheral.setNotifyValue(true, for: c)
+        append("已订阅 \(String(c.uuid.uuidString.prefix(8))) 通知")
+    }
+
+    /// 全部服务的特征都到齐后跑一次：判断走新协议（21E1/32E1）还是旧协议（FF00 系）
+    private func finishDiscovery(_ peripheral: CBPeripheral) {
+        guard !finishedDiscovery else { return }
+        finishedDiscovery = true
         checkedMissing = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self, weak peripheral] in
-            guard let self = self, let p = peripheral, self.target === p else { return }
-            if self.chGPS == nil {
-                self.append("⚠️ 这台设备没有 32E1（GPS 通道），发不了定位")
-            }
-            if self.chAuthWrite == nil {
-                self.append("⚠️ 这台设备没有 21E1（握手通道），跳过握手")
-            }
-            if self.chGPS != nil && self.chAuthWrite != nil {
-                self.append("三个通道齐了，协议匹配")
-            }
+
+        if chGPS != nil && chAuthWrite != nil {
+            append("三个通道齐了，协议匹配（新尾插）")
+            return
         }
+
+        // 走到这里说明不是 Leo 新协议。旧尾插必须把真实 UUID 落到日志里，
+        // 否则永远没法适配 —— 这条不受「详细」开关限制。
+        let dump = legacyChannels
+            .map { "\($0.service)/\($0.uuid)\($0.canWrite ? " W" : "")\($0.canNotify ? " N" : "")" }
+            .joined(separator: "  ")
+        legacyUuidDump = dump
+        append("这台设备不是 Leo 新协议，特征清单：\(dump.isEmpty ? "（无可用特征）" : dump)")
+
+        if chGPS == nil { append("没有 32E1（新协议 GPS 通道）") }
+        if chAuthWrite == nil { append("没有 21E1（新协议握手通道）") }
+
+        let picked = LegacyPick.pick(legacyChannels)
+        if let w = picked.write {
+            legacyWrite = legacyMap[w.uuid + "@" + w.service]
+            append("旧尾插模式：用 \(w.service)/\(w.uuid) 发数据（\(w.withoutResponse ? "无响应" : "有响应")写）")
+        } else {
+            append("⚠️ 没有找到可写特征，发不了定位")
+        }
+        if let n = picked.notify {
+            legacyNotify = legacyMap[n.uuid + "@" + n.service]
+            subscribeIfNeeded(peripheral, legacyNotify)
+        }
+        if legacyWrite != nil {
+            authed = true      // 旧尾插没有握手，直接发
+            gpsWriteType = (picked.write?.withoutResponse ?? false) ? .withoutResponse : .withResponse
+            startGPS(peripheral)
+        }
+    }
+
+    private func handshakeOnce(_ peripheral: CBPeripheral) {
+        guard !handshakeSent else { return }
+        handshakeSent = true
+        handshake(peripheral)
     }
 
     private func handshake(_ peripheral: CBPeripheral) {
@@ -808,7 +1042,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     private func startGPS(_ peripheral: CBPeripheral?) {
-        guard chGPS != nil || mock != nil else {
+        guard chGPS != nil || legacyWrite != nil || mock != nil else {
             append("没有 GPS 数据通道，等下一次")
             return
         }
@@ -821,6 +1055,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         setState(.running)
         if mock != nil {
             append("开始发送定位（模拟尾插，每秒 1 条）")
+        } else if chGPS == nil, legacyWrite != nil {
+            append("开始发送定位（旧尾插通道，每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
         } else {
             append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
         }
@@ -832,7 +1068,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             sendMockFrame(m, forceLog: forceLog)
             return
         }
-        guard let p = target, let ch = chGPS else { return }
+        guard let p = target, let ch = (chGPS ?? legacyWrite) else { return }
         guard let loc = effectiveLocation else {
             append("还没有定位，先不发")
             return

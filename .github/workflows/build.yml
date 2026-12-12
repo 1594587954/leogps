@@ -106,12 +106,20 @@ jobs:
 
           # ===== 门禁 2：模拟尾插握手必须真的通过 =====
           echo "--- 自检结论 ---"
-          grep -o "LEOGPS_GATE:MOCK_[A-Z]* [^\\\"]*" app.log | tail -5 || true
+          grep -o "LEOGPS_GATE:[A-Z_]* [^\\\"]*" app.log | tail -8 || true
           if ! grep -q "LEOGPS_GATE:MOCK_PASS" app.log; then
             echo "GATE FAIL: 模拟握手未通过（详见上面自检日志）"
             exit 1
           fi
-          echo "GATE PASS: 模拟握手 + 帧完整性通过"
+          if ! grep -q "LEOGPS_GATE:LEGACY_PASS" app.log; then
+            echo "GATE FAIL: 旧尾插（FF00 系）选道逻辑未通过"
+            exit 1
+          fi
+          if ! grep -q "LEOGPS_GATE:SEARCH_PASS" app.log; then
+            echo "GATE FAIL: 搜索坐标解析未通过"
+            exit 1
+          fi
+          echo "GATE PASS: 模拟握手 + 帧完整性 + 旧尾插选道 + 搜索解析 全部通过"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
