@@ -32,20 +32,21 @@ struct ContentView: View {
                 Spacer(minLength: 0)
             }
 
-            VStack(spacing: 0) {
+            VStack(spacing: 10) {
                 Spacer(minLength: 0)
-                HStack(alignment: .bottom, spacing: 10) {
-                    bottomCard
+                HStack(spacing: 10) {
+                    Spacer()
                     VStack(spacing: 10) {
                         circleButton("scope", "定位") { locateMe() }
-                        circleButton("antenna.radiowaves.left.and.right", "设备") { model.restart() }
-                        circleButton("list.bullet.rectangle", "设备列表") { showDevices = true }
+                        circleButton("antenna.radiowaves.left.and.right", "重连") { model.restart() }
+                        circleButton("list.bullet.rectangle", "附近设备") { showDevices = true }
                         circleButton("doc.text", "日志") { showLog = true }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                bottomCard
             }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
         }
         .background(Color(red: 0.95, green: 0.96, blue: 0.97))
         .sheet(isPresented: $showLog) { logSheet }

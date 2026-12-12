@@ -51,23 +51,7 @@ struct MapPicker: UIViewRepresentable {
         }
 
         let existing = mv.annotations.compactMap { $0 as? MKPointAnnotation }
-        guard let c = coord else {
-            mv.removeAnnotations(existing)
-            return
-        }
-        if let first = existing.first {
-            if abs(first.coordinate.latitude - c.latitude) > 0.0000001 ||
-                abs(first.coordinate.longitude - c.longitude) > 0.0000001 {
-                mv.removeAnnotations(existing)
-                let a = MKPointAnnotation()
-                a.coordinate = c
-                mv.addAnnotation(a)
-            }
-        } else {
-            let a = MKPointAnnotation()
-            a.coordinate = c
-            mv.addAnnotation(a)
-        }
+        if !existing.isEmpty { mv.removeAnnotations(existing) }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
