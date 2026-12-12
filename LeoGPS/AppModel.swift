@@ -3,6 +3,7 @@ import CoreBluetooth
 import CoreLocation
 import Combine
 import UIKit
+import MapKit
 
 // MARK: - 协议常量（从 sysdiagnose 还原）
 // 匹配一律用字符串包含判断，避免 CBUUID 表示形式差异导致匹配失败
@@ -150,7 +151,7 @@ final class AppModel: NSObject, ObservableObject {
     private var pendingServices = 0
     private var finishedDiscovery = false
     private var handshakeSent = false
-    private var notifiedOnce = Set<UUID>()
+    private var notifiedOnce = Set<CBUUID>()
     private var legacyUuidDump = ""
     private var gpsWriteType: CBCharacteristicWriteType = .withResponse
     private var authed = false
@@ -480,7 +481,7 @@ final class AppModel: NSObject, ObservableObject {
         if let c = lastLocation?.coordinate ?? manualCoord {
             req.region = MKCoordinateRegion(center: c, latitudinalMeters: 60_000, longitudinalMeters: 60_000)
         }
-        MKLocalSearch(request: req).start { [weak self] resp, err in
+        MKLocalSearch(request: req).start { [weak self] (resp: MKLocalSearch.Response?, err: Error?) in
             guard let self = self else { return }
             DispatchQueue.main.async {
                 self.searching = false
