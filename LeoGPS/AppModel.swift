@@ -15,6 +15,14 @@ enum Leo {
     static let chGPSKey = "32E1"
 }
 
+struct SeenDevice: Identifiable {
+    let id: UUID
+    var name: String
+    var rssi: Int
+    var services: String
+    var lastSeen: Date
+}
+
 enum LinkState: String {
     case idle = "未开始"
     case scanning = "正在搜索尾插…"
@@ -63,6 +71,14 @@ final class AppModel: NSObject, ObservableObject {
     @Published var manualCoord: CLLocationCoordinate2D?
     /// 地图可视中心（拖动地图时更新），供「用中心点」按钮取值
     @Published var mapCenter: CLLocationCoordinate2D?
+    /// 扫描到的所有设备（可按行强制连接）
+    @Published var devices: [SeenDevice] = []
+    /// 复制结果提示（如「已复制 1234 字」）
+    @Published var copyTip = ""
+    /// 日志变化后自动写入剪贴板
+    @Published var autoCopy = true
+    /// 真正写进 NMEA 帧的那个坐标（界面直接显示，避免"以为改了其实没改"）
+    @Published var sendingText = "—"
 
     private var central: CBCentralManager?
     private var target: CBPeripheral?
@@ -78,6 +94,10 @@ final class AppModel: NSObject, ObservableObject {
     private var authFallback: DispatchWorkItem?
     private var pendingLBS: (CBPeripheral, String, NSNumber)?
     private var blocked: [UUID: Date] = [:]
+    private var copyDebounce: DispatchWorkItem?
+    private var checkedMissing = false
+    private var lastSentCoord: CLLocationCoordinate2D?
+    private var lastLogAt = Date.distantPast
 
     private let locManager = CLLocationManager()
     private var lastLocation: CLLocation?
@@ -89,6 +109,9 @@ final class AppModel: NSObject, ObservableObject {
         locManager.distanceFilter = kCLDistanceFilterNone
         locManager.pausesLocationUpdatesAutomatically = false
         locManager.showsBackgroundLocationIndicator = true
+        // 关键：不设这一项，App 一进后台/锁屏系统就停止投递坐标
+        locManager.allowsBackgroundLocationUpdates = true
+        locManager.activityType = .other
 
         // 仅用于模拟器截图预览：带 -manualPreview 参数启动时直接进入手动选点
         if ProcessInfo.processInfo.arguments.contains("-manualPreview") {
@@ -104,6 +127,15 @@ final class AppModel: NSObject, ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { [weak self] in
                 guard let self = self else { return }
                 if self.mapCenter != nil { self.useMapCenter() }
+            }
+            // 模拟器没有真实蓝牙，注入两台假设备用于验证设备列表布局
+            devices = [
+                SeenDevice(id: UUID(), name: "Leo", rssi: -52, services: "AF30", lastSeen: Date()),
+                SeenDevice(id: UUID(), name: "LBS123456", rssi: -61, services: "FF00", lastSeen: Date())
+            ]
+            // 2 秒后触发一次手动复制，验证剪贴板链路（截图里能看到「已复制 N 字」）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.copyLogToClipboard()
             }
         }
     }
@@ -141,6 +173,7 @@ final class AppModel: NSObject, ObservableObject {
         target = nil
         clearChannels()
         setState(.idle)
+        lastSentCoord = nil
         append("已停止")
     }
 
@@ -148,6 +181,7 @@ final class AppModel: NSObject, ObservableObject {
         chAuthWrite = nil
         chAuthNotify = nil
         chGPS = nil
+        checkedMissing = false
     }
 
     private func cancelWatchdogs() {
@@ -175,6 +209,7 @@ final class AppModel: NSObject, ObservableObject {
             append("已切换回跟随手机定位")
         }
         refreshCoordText()
+        sendImmediately()
     }
 
     func pickManual(_ c: CLLocationCoordinate2D) {
@@ -182,6 +217,7 @@ final class AppModel: NSObject, ObservableObject {
         manualMode = true
         refreshCoordText()
         append(String(format: "手选坐标 %.6f, %.6f", c.latitude, c.longitude))
+        sendImmediately()
     }
 
     func useCurrentAsManual() {
@@ -205,6 +241,62 @@ final class AppModel: NSObject, ObservableObject {
         guard let loc = effectiveLocation else { return }
         latText = String(format: "%.6f", loc.coordinate.latitude)
         lonText = String(format: "%.6f", loc.coordinate.longitude)
+        sendingText = String(format: "%.6f, %.6f", loc.coordinate.latitude, loc.coordinate.longitude)
+    }
+
+    // MARK: 日志与剪贴板
+
+    /// 把整段日志写进系统剪贴板，供用户直接粘贴到聊天工具
+    func copyLogToClipboard(silent: Bool = false) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.copyLogToClipboard(silent: silent) }
+            return
+        }
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let head = "LeoGPS v\(ver) | 状态=\(state.rawValue) | 设备=\(deviceName)"
+            + " | 已发=\(sentCount) | 坐标=\(latText),\(lonText) | 日志\(logLines.count)行"
+        let text = ([head, "--------------------------------"] + logLines).joined(separator: "\n")
+        UIPasteboard.general.string = text
+        copyTip = "已复制 \(text.count) 字"
+        if !silent { append("已复制日志到剪贴板（\(text.count) 字），去聊天窗口粘贴") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+            guard let self = self else { return }
+            if self.copyTip.hasPrefix("已复制") { self.copyTip = "" }
+        }
+    }
+
+    /// 有新日志时防抖 3 秒再复制，避免每条都写剪贴板
+    private func scheduleAutoCopy() {
+        guard autoCopy else { return }
+        copyDebounce?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            self?.copyLogToClipboard(silent: true)
+        }
+        copyDebounce = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
+    }
+
+    /// 切到后台（比如去微信）时立刻把最新日志放进剪贴板
+    func appDidEnterBackground() {
+        copyLogToClipboard(silent: true)
+    }
+
+    // MARK: 强制连接
+
+    /// 用户点设备列表某一行 —— 不做名称匹配，直接连
+    func connectTo(_ d: SeenDevice) {
+        guard let central = central else {
+            append("蓝牙还没就绪，稍等")
+            return
+        }
+        blocked.removeValue(forKey: d.id)
+        guard let p = central.retrievePeripherals(withIdentifiers: [d.id]).first else {
+            append("\(d.name.isEmpty ? "该设备" : d.name) 已不在范围内，重新扫描")
+            restart()
+            return
+        }
+        append("手动指定连接：\(d.name.isEmpty ? "(无名)" : d.name)")
+        connectNow(central, p, name: d.name, rssi: NSNumber(value: d.rssi))
     }
 
     // MARK: 权限
@@ -254,6 +346,7 @@ final class AppModel: NSObject, ObservableObject {
             self.logLines.append(s)
             if self.logLines.count > 300 { self.logLines.removeFirst(self.logLines.count - 300) }
         }
+        scheduleAutoCopy()
     }
 }
 
@@ -290,6 +383,22 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         let advStr = advServices.map { $0.uuidString.uppercased() }.joined(separator: ",")
         let hasAdvKey = advStr.contains(Leo.advKey) || advStr.contains(Leo.svcGPSKey)
 
+        // 记录到「附近设备」列表；首次出现时打一行日志（这是判断尾插有没有被看到的关键）
+        let rssiInt = RSSI.intValue
+        if let idx = devices.firstIndex(where: { $0.id == peripheral.identifier }) {
+            if Date().timeIntervalSince(devices[idx].lastSeen) > 2 {
+                devices[idx].rssi = rssiInt
+                devices[idx].lastSeen = Date()
+                if devices[idx].name.isEmpty, !name.isEmpty { devices[idx].name = name }
+                if devices[idx].services.isEmpty, !advStr.isEmpty { devices[idx].services = advStr }
+            }
+        } else {
+            devices.append(SeenDevice(id: peripheral.identifier, name: name, rssi: rssiInt,
+                                      services: advStr, lastSeen: Date()))
+            if devices.count > 20 { devices.removeFirst(devices.count - 20) }
+            append("看到设备 \(name.isEmpty ? "(无名)" : name) \(rssiInt)dBm 广播=[\(advStr)]")
+        }
+
         let isLeo = upper.contains("LEO") || hasAdvKey
         let isLBS = upper.contains("LBS") && !isLeo
 
@@ -317,6 +426,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         central.stopScan()
         target = peripheral
         peripheral.delegate = self
+        checkedMissing = false
         deviceName = name.isEmpty ? "(未知设备)" : name
         setState(.connecting)
         append("发现 \(deviceName)  \(rssi) dBm，正在连接")
@@ -416,6 +526,26 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             handshake(peripheral)
         }
         if authed { startGPS(peripheral) }
+
+        checkMissingChannels(peripheral)
+    }
+
+    /// 特征发现完后 1.2 秒检查一次：缺哪个通道，明确告诉用户
+    private func checkMissingChannels(_ peripheral: CBPeripheral) {
+        guard !checkedMissing else { return }
+        checkedMissing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self, weak peripheral] in
+            guard let self = self, let p = peripheral, self.target === p else { return }
+            if self.chGPS == nil {
+                self.append("⚠️ 这台设备没有 32E1（GPS 通道），发不了定位")
+            }
+            if self.chAuthWrite == nil {
+                self.append("⚠️ 这台设备没有 21E1（握手通道），跳过握手")
+            }
+            if self.chGPS != nil && self.chAuthWrite != nil {
+                self.append("三个通道齐了，协议匹配")
+            }
+        }
     }
 
     private func handshake(_ peripheral: CBPeripheral) {
@@ -463,19 +593,43 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         timer?.invalidate()
         let writeType = gpsWriteType
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self,
-                  let p = self.target,
-                  let ch = self.chGPS else { return }
-            guard let loc = self.effectiveLocation else {
-                self.append("还没有定位，先不发")
-                return
-            }
-            let frame = NMEA.frame(for: loc, at: Date())
-            p.writeValue(frame, for: ch, type: writeType)
-            DispatchQueue.main.async { self.sentCount += 1 }
+            self?.sendOneFrame()
         }
         setState(.running)
         append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
+    }
+
+    /// 发一帧当前坐标；坐标变化时打日志（限流，避免 GPS 抖动刷屏）
+    private func sendOneFrame(forceLog: Bool = false) {
+        guard let p = target, let ch = chGPS else { return }
+        guard let loc = effectiveLocation else {
+            append("还没有定位，先不发")
+            return
+        }
+        let c = loc.coordinate
+        var moved = true
+        if let prev = lastSentCoord {
+            let meters = hypot((c.latitude - prev.latitude) * 111_000,
+                               (c.longitude - prev.longitude) * 102_000)
+            moved = meters > 5
+        }
+        let shouldLog = forceLog || lastSentCoord == nil || (moved && Date().timeIntervalSince(lastLogAt) > 4)
+        if shouldLog {
+            append(String(format: "发送坐标 %.6f, %.6f", c.latitude, c.longitude))
+            lastLogAt = Date()
+        }
+        lastSentCoord = c
+        DispatchQueue.main.async {
+            self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
+        }
+        p.writeValue(NMEA.frame(for: loc, at: Date()), for: ch, type: gpsWriteType)
+        DispatchQueue.main.async { self.sentCount += 1 }
+    }
+
+    /// 选点变化后立刻发一帧，不用等下一秒
+    private func sendImmediately() {
+        guard timer != nil else { return }
+        sendOneFrame(forceLog: true)
     }
 }
 
@@ -506,6 +660,7 @@ extension AppModel: CLLocationManagerDelegate {
             guard !self.manualMode else { return }
             self.latText = String(format: "%.6f", loc.coordinate.latitude)
             self.lonText = String(format: "%.6f", loc.coordinate.longitude)
+            self.sendingText = String(format: "%.6f, %.6f", loc.coordinate.latitude, loc.coordinate.longitude)
         }
     }
 

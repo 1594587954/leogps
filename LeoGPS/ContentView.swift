@@ -3,17 +3,23 @@ import MapKit
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             modeCard
             statusCard
             coordCard
             hintCard
+            deviceCard
             logCard
         }
         .padding(16)
         .background(Color(red: 0.07, green: 0.08, blue: 0.10).ignoresSafeArea())
+        .onChange(of: scenePhase) { phase in
+            // 切走 App（比如去微信）时，剪贴板里就是最新日志
+            if phase != .active { model.appDidEnterBackground() }
+        }
     }
 
     // MARK: 定位来源
@@ -108,10 +114,67 @@ struct ContentView: View {
         .cornerRadius(12)
     }
 
+    // MARK: 附近设备（点一行强制连接，绕开名称匹配）
+    private var deviceCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("附近设备 \(model.devices.count)")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.5))
+                Spacer()
+                Text("点一行即强制连接")
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.35))
+            }
+            if model.devices.isEmpty {
+                Text("扫描中…")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.35))
+                    .padding(.vertical, 2)
+            } else {
+                ForEach(Array(model.devices.sorted { $0.rssi > $1.rssi }.prefix(3))) { d in
+                    Button {
+                        model.connectTo(d)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(d.name.isEmpty ? "(无名)" : d.name)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.9))
+                            Text("\(d.rssi)dBm")
+                                .font(.system(size: 10))
+                                .foregroundColor(.white.opacity(0.4))
+                            Spacer()
+                            Text("连接")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(Color(red: 0.35, green: 0.68, blue: 1.0))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(6)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.06))
+        .cornerRadius(12)
+    }
+
     private var coordCard: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             row("纬度", model.latText)
             row("经度", model.lonText)
+            Divider().background(Color.white.opacity(0.08))
+            HStack {
+                Text("正在发送")
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.45))
+                Spacer()
+                Text(model.sendingText)
+                    .font(.system(size: 14, design: .monospaced))
+                    .foregroundColor(Color(red: 0.3, green: 0.85, blue: 0.5))
+            }
         }
         .padding(14)
         .background(Color.white.opacity(0.06))
@@ -132,26 +195,57 @@ struct ContentView: View {
     }
 
     private var logCard: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(model.logLines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.6))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 6) {
+            HStack(spacing: 7) {
+                Text("日志")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.5))
+                if !model.copyTip.isEmpty {
+                    Text(model.copyTip)
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(red: 0.3, green: 0.85, blue: 0.5))
+                }
+                Spacer()
+                Button(model.autoCopy ? "自动复制 开" : "自动复制 关") {
+                    model.autoCopy.toggle()
+                }
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(model.autoCopy ? 0.16 : 0.06))
+                .cornerRadius(6)
+                Button("复制日志") { model.copyLogToClipboard() }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color(red: 0.15, green: 0.55, blue: 0.95))
+                    .cornerRadius(6)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(model.logLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.6))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(10)
+                }
+                .frame(maxHeight: .infinity)
+                .background(Color.black.opacity(0.35))
+                .cornerRadius(12)
+                .onChange(of: model.logLines.count) { count in
+                    if count > 0 {
+                        proxy.scrollTo(count - 1, anchor: .bottom)
                     }
                 }
-                .padding(10)
             }
             .frame(maxHeight: .infinity)
-            .background(Color.black.opacity(0.35))
-            .cornerRadius(12)
-            .onChange(of: model.logLines.count) { count in
-                if count > 0 {
-                    proxy.scrollTo(count - 1, anchor: .bottom)
-                }
-            }
         }
         .frame(maxHeight: .infinity)
     }
