@@ -100,7 +100,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var sentCount = 0
     @Published var logLines: [String] = []
     @Published var permissionHint = ""
-    @Published var manualMode = false
+    /// 有尾插时永远是「选点发送」，不再有"跟随手机"这回事（跟随=发真实位置，没意义）
+    @Published var manualMode = true
     @Published var manualCoord: CLLocationCoordinate2D?
     /// 地图可视中心（拖动地图时更新），供「用中心点」按钮取值
     @Published var mapCenter: CLLocationCoordinate2D?

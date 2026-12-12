@@ -228,27 +228,33 @@ struct ContentView: View {
             }
 
             HStack(spacing: 8) {
-                Picker("", selection: Binding(
-                    get: { model.manualMode },
-                    set: { model.setManualMode($0) }
-                )) {
-                    Text("跟随手机").tag(false)
-                    Text("手动选点").tag(true)
-                }
-                .pickerStyle(.segmented)
-
                 Button {
                     model.useMapCenter()
                 } label: {
-                    Text("用中心点")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(teal)
-                        .cornerRadius(10)
+                    HStack(spacing: 6) {
+                        Image(systemName: "location.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("用中心点发送")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(teal)
+                    .cornerRadius(12)
                 }
-                .fixedSize()
+
+                Button {
+                    model.useCurrentAsManual()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(ink.opacity(0.7))
+                        .frame(width: 44, height: 42)
+                        .background(Color(red: 0.94, green: 0.95, blue: 0.96))
+                        .cornerRadius(12)
+                }
+                .accessibilityLabel("用手机当前真实位置")
             }
         }
         .padding(14)
