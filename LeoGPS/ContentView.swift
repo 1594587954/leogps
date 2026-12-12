@@ -243,7 +243,16 @@ struct ContentView: View {
                         .foregroundColor(Color(red: 0.3, green: 0.85, blue: 0.5))
                 }
                 Spacer()
-                Button(model.autoCopy ? "自动复制 开" : "自动复制 关") {
+                Button(model.verbose ? "详细 ✓" : "详细") {
+                    model.verbose.toggle()
+                }
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(model.verbose ? 0.16 : 0.06))
+                .cornerRadius(6)
+                Button(model.autoCopy ? "自动 ✓" : "自动") {
                     model.autoCopy.toggle()
                 }
                 .font(.system(size: 10, weight: .medium))

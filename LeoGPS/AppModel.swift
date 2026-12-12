@@ -84,6 +84,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var copyTip = ""
     /// 日志变化后自动写入剪贴板
     @Published var autoCopy = true
+    /// 详细日志（每台设备的广播、逐帧十六进制、回执原文）—— 默认关闭，只留有用信息
+    @Published var verbose = false
     /// 真正写进 NMEA 帧的那个坐标（界面直接显示，避免"以为改了其实没改"）
     @Published var sendingText = "—"
     /// 系统定位接管状态：只有这里显示「已接管」才是真的生效
@@ -115,6 +117,16 @@ final class AppModel: NSObject, ObservableObject {
     private var loggedMtu = false
     /// 模拟尾插（仅 -mockDongle 启动参数下存在）
     private var mock: MockDongle?
+    /// 已打过日志的设备（每台只记一次，防止刷屏）
+    private var seenLogged = Set<UUID>()
+    /// 上次刷新设备列表的时间（限流，避免整屏重算）
+    private var lastDevicesRefresh = Date.distantPast
+    /// 连接超时兜底
+    private var connectWatchdog: DispatchWorkItem?
+    /// 本轮扫描起始时间 / 是否已提示过
+    private var scanStartedAt: Date?
+    private var scanHinted = false
+    private var scanCycle = 0
 
     private let locManager = CLLocationManager()
     private var lastLocation: CLLocation?
@@ -273,6 +285,8 @@ final class AppModel: NSObject, ObservableObject {
         clearChannels()
         setState(.idle)
         lastSentCoord = nil
+        scanStartedAt = nil
+        scanHinted = false
         append("已停止")
     }
 
@@ -287,6 +301,7 @@ final class AppModel: NSObject, ObservableObject {
         scanWatchdog?.cancel(); scanWatchdog = nil
         discoverWatchdog?.cancel(); discoverWatchdog = nil
         authFallback?.cancel(); authFallback = nil
+        connectWatchdog?.cancel(); connectWatchdog = nil
     }
 
     // MARK: 手动选点
@@ -445,16 +460,29 @@ final class AppModel: NSObject, ObservableObject {
         guard let central = central, central.state == .poweredOn, target == nil else { return }
         setState(.scanning)
         let now = Date()
+        if scanStartedAt == nil { scanStartedAt = now }
         blocked = blocked.filter { now.timeIntervalSince($0.value) < 20 }
+        // 不要开 AllowDuplicates：每台设备只上报一次就够用来连接，
+        // 开了以后每秒几十次回调 + 全屏重算，会把主队列堵住，连接回调跟着卡。
         central.scanForPeripherals(withServices: nil,
-                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
-        append("开始扫描…")
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        scanCycle += 1
+        if scanCycle == 1 {
+            append("开始扫描…")
+        } else {
+            appendDetail("重新扫描（第 \(scanCycle) 轮，已见 \(devices.count) 台）")
+        }
+
+        // 扫了 15 秒还没找到尾插，给一次明确提示，别再无限静默重扫
+        if let s = scanStartedAt, now.timeIntervalSince(s) > 15, !scanHinted {
+            scanHinted = true
+            append("⚠️ 15 秒没看到 Leo/LBS：尾插插紧了吗？原版 Nnzs 是否还连着（同一尾插只能被一个 App 占用）？")
+        }
 
         scanWatchdog?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self = self, self.wantRun, self.target == nil else { return }
             self.central?.stopScan()
-            self.append("重新扫描…")
             self.beginScan()
         }
         scanWatchdog = w
@@ -474,6 +502,12 @@ final class AppModel: NSObject, ObservableObject {
             if self.logLines.count > 300 { self.logLines.removeFirst(self.logLines.count - 300) }
         }
         scheduleAutoCopy()
+    }
+
+    /// 只有打开「详细」才写的日志：广播包、逐帧十六进制、设备清单
+    func appendDetail(_ line: String) {
+        guard verbose else { return }
+        append(line)
     }
 }
 
@@ -510,24 +544,47 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         let advStr = advServices.map { $0.uuidString.uppercased() }.joined(separator: ",")
         let hasAdvKey = advStr.contains(Leo.advKey) || advStr.contains(Leo.svcGPSKey)
 
-        // 记录到「附近设备」列表；首次出现时打一行日志（这是判断尾插有没有被看到的关键）
         let rssiInt = RSSI.intValue
+        let firstTime = !seenLogged.contains(peripheral.identifier)
+
+        // 设备列表：首次出现才新增，之后最多 1 秒刷一次信号强度。
+        // 广播包每秒几十条，每次改数组都会触发整屏重算 —— 刷太快会把主队列堵死，
+        // 连接回调跟着延迟，表现就是一直卡在「连接中」。
         if let idx = devices.firstIndex(where: { $0.id == peripheral.identifier }) {
-            if Date().timeIntervalSince(devices[idx].lastSeen) > 2 {
-                devices[idx].rssi = rssiInt
-                devices[idx].lastSeen = Date()
-                if devices[idx].name.isEmpty, !name.isEmpty { devices[idx].name = name }
-                if devices[idx].services.isEmpty, !advStr.isEmpty { devices[idx].services = advStr }
+            if Date().timeIntervalSince(lastDevicesRefresh) > 1.0 {
+                lastDevicesRefresh = Date()
+                var d = devices[idx]
+                d.rssi = rssiInt
+                d.lastSeen = Date()
+                if d.name.isEmpty, !name.isEmpty { d.name = name }
+                if d.services.isEmpty, !advStr.isEmpty { d.services = advStr }
+                devices[idx] = d
             }
         } else {
             devices.append(SeenDevice(id: peripheral.identifier, name: name, rssi: rssiInt,
                                       services: advStr, lastSeen: Date()))
+            lastDevicesRefresh = Date()
             if devices.count > 20 { devices.removeFirst(devices.count - 20) }
-            append("看到设备 \(name.isEmpty ? "(无名)" : name) \(rssiInt)dBm 广播=[\(advStr)]")
         }
 
         let isLeo = upper.contains("LEO") || hasAdvKey
         let isLBS = upper.contains("LBS") && !isLeo
+
+        // 日志只留有用的：非尾插设备只在「详细」模式下才记
+        if firstTime {
+            seenLogged.insert(peripheral.identifier)
+            if seenLogged.count > 200 { seenLogged.removeAll() }
+            var extra = ""
+            if let mf = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, !mf.isEmpty {
+                extra = " 厂商=" + mf.prefix(12).map { String(format: "%02X", $0) }.joined()
+            }
+            let label = name.isEmpty ? "(无名)" : name
+            if isLeo || isLBS {
+                append("看到尾插 \(label) \(rssiInt)dBm 服务=[\(advStr)]\(extra)")
+            } else {
+                appendDetail("其他设备 \(label) \(rssiInt)dBm 服务=[\(advStr)]\(extra)")
+            }
+        }
 
         if isLeo {
             connectNow(central, peripheral, name: name, rssi: RSSI)
@@ -550,6 +607,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                             name: String, rssi: NSNumber) {
         scanWatchdog?.cancel()
         pendingLBS = nil
+        scanStartedAt = nil
+        scanHinted = false
         central.stopScan()
         target = peripheral
         peripheral.delegate = self
@@ -558,9 +617,28 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         setState(.connecting)
         append("发现 \(deviceName)  \(rssi) dBm，正在连接")
         central.connect(peripheral, options: nil)
+
+        // 连接超时兜底：iOS 的连接请求没有超时，卡住就一直卡在「连接中」
+        connectWatchdog?.cancel()
+        let cw = DispatchWorkItem { [weak self, weak peripheral] in
+            guard let self = self, let p = peripheral, self.target === p else { return }
+            guard self.state == .connecting else { return }
+            self.append("⚠️ 连接 8 秒没连上，取消重试（尾插是否插好？是否被别的 App 占着？）")
+            self.central?.cancelPeripheralConnection(p)
+            self.target = nil
+            self.clearChannels()
+            self.blocked[p.identifier] = Date()
+            if self.wantRun {
+                self.setState(.waiting)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.beginScan() }
+            }
+        }
+        connectWatchdog = cw
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: cw)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        connectWatchdog?.cancel()
         append("已连接，开始发现全部服务")
         setState(.authing)
         peripheral.discoverServices(nil)
@@ -581,6 +659,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
+        connectWatchdog?.cancel()
         append("连接失败：\(error?.localizedDescription ?? "未知")")
         blocked[peripheral.identifier] = Date()
         scanWatchdog?.cancel()
@@ -617,7 +696,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             append("没发现任何服务")
             return
         }
-        append("服务(\(services.count))：\(services.map { $0.uuid.uuidString }.joined(separator: " | "))")
+        append("发现服务 \(services.count) 个")
+        appendDetail("服务列表：\(services.map { $0.uuid.uuidString }.joined(separator: " | "))")
         for s in services {
             peripheral.discoverCharacteristics(nil, for: s)
         }
@@ -632,7 +712,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         guard let chars = service.characteristics, !chars.isEmpty else { return }
         let shortChars = chars.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
-        append("特征 \(String(service.uuid.uuidString.prefix(8)))：\(shortChars)")
+        appendDetail("特征 \(String(service.uuid.uuidString.prefix(8)))：\(shortChars)")
 
         for c in chars {
             let u = c.uuid.uuidString.uppercased()
@@ -698,7 +778,11 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard let data = characteristic.value else { return }
         let hex = data.map { String(format: "%02X", $0) }.joined()
         let text = String(data: data, encoding: .utf8) ?? ""
-        append("回执[\(String(characteristic.uuid.uuidString.prefix(8)))] \(text) (\(hex))")
+        if text.contains("authSuc") {
+            append("尾插回执 authSuc")
+        } else {
+            appendDetail("回执[\(String(characteristic.uuid.uuidString.prefix(8)))] \(text) (\(hex))")
+        }
 
         if !authed, text.contains("authSuc") {
             authed = true
@@ -774,7 +858,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         if !loggedFirstFrame {
             loggedFirstFrame = true
             let head = data.prefix(24).map { String(format: "%02X", $0) }.joined(separator: " ")
-            append("首帧 \(data.count) 字节，开头：\(head)")
+            appendDetail("首帧 \(data.count) 字节，开头：\(head)")
         }
         writeFrame(data, on: p, ch: ch)
         DispatchQueue.main.async { self.sentCount += 1 }
@@ -785,7 +869,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         let maxLen = p.maximumWriteValueLength(for: gpsWriteType)
         if !loggedMtu {
             loggedMtu = true
-            append("单包上限 \(maxLen) 字节 / 帧长 \(data.count) 字节 → \(data.count > maxLen ? "分 \(Int(ceil(Double(data.count) / Double(max(maxLen, 1))))) 片" : "一次写完")")
+            appendDetail("单包上限 \(maxLen) 字节 / 帧长 \(data.count) 字节 → \(data.count > maxLen ? "分 \(Int(ceil(Double(data.count) / Double(max(maxLen, 1))))) 片" : "一次写完")")
         }
         if maxLen <= 0 || data.count <= maxLen {
             p.writeValue(data, for: ch, type: gpsWriteType)
@@ -808,7 +892,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         if !loggedFirstFrame {
             loggedFirstFrame = true
             let head = data.prefix(24).map { String(format: "%02X", $0) }.joined(separator: " ")
-            append("首帧 \(data.count) 字节，开头：\(head)")
+            appendDetail("首帧 \(data.count) 字节，开头：\(head)")
         }
         let bytes = [UInt8](data)
         var off = 0
