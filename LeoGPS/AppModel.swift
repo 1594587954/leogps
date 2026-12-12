@@ -32,6 +32,13 @@ enum LinkState: String {
     case waiting = "已断开 · 等待重连…"
 }
 
+/// 系统定位是否真的被尾插接管（这是「别的 App / 地图也跟着变」的唯一证据）
+enum SysSwitch: String {
+    case unknown = "待检测"
+    case effective = "已接管 · 全部 App 生效"
+    case notEffective = "未接管 · 仍是真实位置"
+}
+
 // MARK: - NMEA 组帧
 enum NMEA {
     static func frame(for location: CLLocation, at date: Date) -> Data {
@@ -79,6 +86,12 @@ final class AppModel: NSObject, ObservableObject {
     @Published var autoCopy = true
     /// 真正写进 NMEA 帧的那个坐标（界面直接显示，避免"以为改了其实没改"）
     @Published var sendingText = "—"
+    /// 系统定位接管状态：只有这里显示「已接管」才是真的生效
+    @Published var sysSwitch: SysSwitch = .unknown
+    /// 手机系统定位与手选坐标的直线距离（米），-1 表示还没有样本
+    @Published var sysDelta: Double = -1
+    /// 写入失败次数（帧被蓝牙层拒收时会涨，这是排查"发了但没生效"的关键数字）
+    @Published var writeFail = 0
 
     private var central: CBCentralManager?
     private var target: CBPeripheral?
@@ -98,6 +111,8 @@ final class AppModel: NSObject, ObservableObject {
     private var checkedMissing = false
     private var lastSentCoord: CLLocationCoordinate2D?
     private var lastLogAt = Date.distantPast
+    private var loggedFirstFrame = false
+    private var loggedMtu = false
 
     private let locManager = CLLocationManager()
     private var lastLocation: CLLocation?
@@ -137,7 +152,24 @@ final class AppModel: NSObject, ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 self?.copyLogToClipboard()
             }
+            // 5 秒后跑一次「验真判定」自检：同一位置应判已接管，跨城市应判未接管
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                self?.previewSelfTest()
+            }
         }
+    }
+
+    /// 仅预览模式用：验证「验真判定」的阈值逻辑是否会把两种情形分对
+    private func previewSelfTest() {
+        let a = CLLocation(latitude: 22.543099, longitude: 114.057868)
+        let near = CLLocation(latitude: 22.543130, longitude: 114.057890)
+        let far = CLLocation(latitude: 23.129000, longitude: 113.264000)
+        let d1 = a.distance(from: near)
+        let d2 = a.distance(from: far)
+        let ok1 = d1 < 25
+        let ok2 = d2 >= 25
+        append("自检 同点差 \(Int(d1))m → \(ok1 ? "已接管" : "未接管")【期望已接管】\(ok1 ? "通过" : "失败")")
+        append("自检 异地差 \(Int(d2))m → \(ok2 ? "未接管" : "已接管")【期望未接管】\(ok2 ? "通过" : "失败")")
     }
 
     // MARK: 生命周期
@@ -208,16 +240,21 @@ final class AppModel: NSObject, ObservableObject {
         } else {
             append("已切换回跟随手机定位")
         }
+        sysSwitch = .unknown
+        sysDelta = -1
         refreshCoordText()
-        sendImmediately()
+        sendBurst()
     }
 
     func pickManual(_ c: CLLocationCoordinate2D) {
         manualCoord = c
         manualMode = true
+        // 坐标一变就重新验真，否则会显示上一次的结论
+        sysSwitch = .unknown
+        sysDelta = -1
         refreshCoordText()
         append(String(format: "手选坐标 %.6f, %.6f", c.latitude, c.longitude))
-        sendImmediately()
+        sendBurst()
     }
 
     func useCurrentAsManual() {
@@ -584,6 +621,18 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
+    /// 写回执：帧被蓝牙层拒收会在这里报错，必须记下来（"发了但没生效"就看这个数字）
+    func peripheral(_ peripheral: CBPeripheral,
+                    didWriteValueFor characteristic: CBCharacteristic,
+                    error: Error?) {
+        guard let e = error else { return }
+        let n = writeFail + 1
+        DispatchQueue.main.async { self.writeFail = n }
+        if n <= 5 || n % 30 == 0 {
+            append("⚠️ 写入失败第 \(n) 次：\(e.localizedDescription)（通道 \(String(characteristic.uuid.uuidString.prefix(8)))）")
+        }
+    }
+
     private func startGPS(_ peripheral: CBPeripheral) {
         guard chGPS != nil else {
             append("没有 GPS 数据通道，等下一次")
@@ -622,8 +671,46 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         DispatchQueue.main.async {
             self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
         }
-        p.writeValue(NMEA.frame(for: loc, at: Date()), for: ch, type: gpsWriteType)
+
+        let data = NMEA.frame(for: loc, at: Date())
+        if !loggedFirstFrame {
+            loggedFirstFrame = true
+            let head = data.prefix(24).map { String(format: "%02X", $0) }.joined(separator: " ")
+            append("首帧 \(data.count) 字节，开头：\(head)")
+        }
+        writeFrame(data, on: p, ch: ch)
         DispatchQueue.main.async { self.sentCount += 1 }
+    }
+
+    /// 按蓝牙单包上限分片写（138 字节 > MTU 时，整包写会被直接拒收 —— 这是"发了没生效"的头号原因）
+    private func writeFrame(_ data: Data, on p: CBPeripheral, ch: CBCharacteristic) {
+        let maxLen = p.maximumWriteValueLength(for: gpsWriteType)
+        if !loggedMtu {
+            loggedMtu = true
+            append("单包上限 \(maxLen) 字节 / 帧长 \(data.count) 字节 → \(data.count > maxLen ? "分 \(Int(ceil(Double(data.count) / Double(max(maxLen, 1))))) 片" : "一次写完")")
+        }
+        if maxLen <= 0 || data.count <= maxLen {
+            p.writeValue(data, for: ch, type: gpsWriteType)
+            return
+        }
+        let bytes = [UInt8](data)
+        var off = 0
+        while off < bytes.count {
+            let end = min(off + maxLen, bytes.count)
+            p.writeValue(Data(bytes[off..<end]), for: ch, type: gpsWriteType)
+            off = end
+        }
+    }
+
+    /// 坐标改动后连发 3 帧（间隔 0.2 秒），让尾插更快接受新位置，不用等下一秒
+    private func sendBurst(_ n: Int = 3) {
+        guard timer != nil else { return }
+        for i in 0..<n {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.2) { [weak self] in
+                guard let self = self, self.timer != nil else { return }
+                self.sendOneFrame(forceLog: i == 0)
+            }
+        }
     }
 
     /// 选点变化后立刻发一帧，不用等下一秒
@@ -657,6 +744,26 @@ extension AppModel: CLLocationManagerDelegate {
         guard let loc = locations.last else { return }
         lastLocation = loc
         DispatchQueue.main.async {
+            // 验真：手动模式下，如果系统投递给 App 的定位已经变成手选坐标，
+            // 说明尾插已经接管了系统定位 —— 这时别的 App / 地图也会跟着变。
+            if self.manualMode, let m = self.manualCoord {
+                let target = CLLocation(latitude: m.latitude, longitude: m.longitude)
+                let d = target.distance(from: loc)
+                self.sysDelta = d
+                // 25 米内算已接管；60 米外才算未接管（中间是灰区，防抖）
+                let s: SysSwitch
+                if d < 25 { s = .effective }
+                else if d > 60 { s = .notEffective }
+                else { s = self.sysSwitch }
+                if s != self.sysSwitch {
+                    self.sysSwitch = s
+                    if s == .effective {
+                        self.append("✅ 系统定位已接管，其他地图也会显示新位置")
+                    } else {
+                        self.append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
+                    }
+                }
+            }
             guard !self.manualMode else { return }
             self.latText = String(format: "%.6f", loc.coordinate.latitude)
             self.lonText = String(format: "%.6f", loc.coordinate.longitude)

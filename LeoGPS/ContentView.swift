@@ -175,6 +175,43 @@ struct ContentView: View {
                     .font(.system(size: 14, design: .monospaced))
                     .foregroundColor(Color(red: 0.3, green: 0.85, blue: 0.5))
             }
+            if model.manualMode {
+                Divider().background(Color.white.opacity(0.08))
+                HStack(spacing: 6) {
+                    Text("系统定位")
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    Circle()
+                        .fill(sysColor)
+                        .frame(width: 7, height: 7)
+                    Text(model.sysSwitch.rawValue)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(sysColor)
+                }
+                if model.sysDelta >= 0 {
+                    HStack {
+                        Text("系统位置与手选点相差")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.35))
+                        Spacer()
+                        Text(String(format: "%.0f 米", model.sysDelta))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.5))
+                    }
+                }
+            }
+            if model.writeFail > 0 {
+                HStack {
+                    Text("蓝牙写入失败")
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange.opacity(0.9))
+                    Spacer()
+                    Text("\(model.writeFail) 次")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.orange.opacity(0.9))
+                }
+            }
         }
         .padding(14)
         .background(Color.white.opacity(0.06))
@@ -259,6 +296,14 @@ struct ContentView: View {
             Text(value)
                 .font(.system(size: 15, design: .monospaced))
                 .foregroundColor(.white.opacity(0.92))
+        }
+    }
+
+    private var sysColor: Color {
+        switch model.sysSwitch {
+        case .effective: return Color(red: 0.2, green: 0.85, blue: 0.45)
+        case .notEffective: return Color(red: 0.95, green: 0.55, blue: 0.2)
+        case .unknown: return Color.white.opacity(0.4)
         }
     }
 

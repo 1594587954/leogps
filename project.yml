@@ -15,8 +15,8 @@ targets:
       path: LeoGPS/Info.plist
       properties:
         CFBundleDisplayName: Leo GPS
-        CFBundleShortVersionString: "1.6"
-        CFBundleVersion: "6"
+        CFBundleShortVersionString: "1.7"
+        CFBundleVersion: "7"
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UIStatusBarStyle: UIStatusBarStyleLightContent
@@ -33,8 +33,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leogps.app
-        MARKETING_VERSION: "1.6"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "1.7"
+        CURRENT_PROJECT_VERSION: "7"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_IDENTITY: ""
