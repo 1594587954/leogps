@@ -84,18 +84,34 @@ jobs:
           sleep 9
           xcrun simctl io "$DEV" screenshot preview-manual.png
 
+          # ---------- 场景三：内置模拟尾插，跑真实握手 + 138 字节帧（含 20 字节分片） ----------
+          xcrun simctl terminate "$DEV" com.leogps.app || true
+          sleep 1
+          xcrun simctl launch "$DEV" com.leogps.app -mockDongle || true
+          sleep 15
+          xcrun simctl io "$DEV" screenshot preview-mock.png
+
           # 把 App 的系统日志落盘，便于排查
-          xcrun simctl spawn "$DEV" log show --last 2m --predicate 'process == "LeoGPS"' > app.log 2>/dev/null || true
+          xcrun simctl spawn "$DEV" log show --last 3m --predicate 'process == "LeoGPS"' > app.log 2>/dev/null || true
 
           ls -lh preview-*.png
-          # ===== 门禁：截图必须存在且不是空白 =====
-          for f in preview-auto.png preview-manual.png; do
+          # ===== 门禁 1：截图必须存在且不是空白 =====
+          for f in preview-auto.png preview-manual.png preview-mock.png; do
             if [ ! -s "$f" ]; then echo "GATE FAIL: $f 不存在"; exit 1; fi
             SZ=$(stat -f%z "$f")
             echo "$f size=$SZ"
             if [ "$SZ" -lt 40000 ]; then echo "GATE FAIL: $f 过小，疑似空白"; exit 1; fi
           done
           echo "GATE PASS: 截图已生成"
+
+          # ===== 门禁 2：模拟尾插握手必须真的通过 =====
+          echo "--- 自检结论 ---"
+          grep -o "LEOGPS_GATE:MOCK_[A-Z]* [^\\\"]*" app.log | tail -5 || true
+          if ! grep -q "LEOGPS_GATE:MOCK_PASS" app.log; then
+            echo "GATE FAIL: 模拟握手未通过（详见上面自检日志）"
+            exit 1
+          fi
+          echo "GATE PASS: 模拟握手 + 帧完整性通过"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

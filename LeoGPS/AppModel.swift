@@ -113,6 +113,8 @@ final class AppModel: NSObject, ObservableObject {
     private var lastLogAt = Date.distantPast
     private var loggedFirstFrame = false
     private var loggedMtu = false
+    /// 模拟尾插（仅 -mockDongle 启动参数下存在）
+    private var mock: MockDongle?
 
     private let locManager = CLLocationManager()
     private var lastLocation: CLLocation?
@@ -172,18 +174,83 @@ final class AppModel: NSObject, ObservableObject {
         append("自检 异地差 \(Int(d2))m → \(ok2 ? "未接管" : "已接管")【期望未接管】\(ok2 ? "通过" : "失败")")
     }
 
+    // MARK: 模拟尾插自检（无实物时验证协议链路）
+
+    private func runMockScenario() {
+        append("【模拟】无实物尾插：内置模拟尾插按真机协议应答，开始两轮自检")
+        mockPass(index: 1, maxWrite: 185) { [weak self] ok1 in
+            guard let self = self else { return }
+            self.mockPass(index: 2, maxWrite: 20) { ok2 in
+                let pass = ok1 && ok2
+                let m = self.mock
+                self.append(pass
+                    ? "【模拟】自检通过：握手 + 138 字节帧完整 ✓"
+                    : "【模拟】自检失败，看上面断在哪一步")
+                let marker = "LEOGPS_GATE:MOCK_\(pass ? "PASS" : "FAIL") p1=\(ok1 ? 1 : 0) p2=\(ok2 ? 1 : 0) frames=\(m?.frames ?? 0) bad=\(m?.badFrames ?? 0) chunks=\(m?.chunks ?? 0)"
+                NSLog("%@", marker)
+                self.copyLogToClipboard(silent: true)
+            }
+        }
+    }
+
+    /// 跑一轮：模拟尾插回 authSuc → App 进入 1Hz 发帧 → 检查帧数/完整性
+    private func mockPass(index: Int, maxWrite: Int, done: @escaping (Bool) -> Void) {
+        let m = MockDongle(maxWrite: maxWrite)
+        mock = m
+        authed = false
+        loggedFirstFrame = false
+        checkedMissing = false
+        let label = "第\(index)轮（单包上限 \(maxWrite) 字节）"
+        append("【模拟】\(label) 开始，单包上限 \(maxWrite) / 帧长 138 → \(138 > maxWrite ? "分 \(Int(ceil(138.0 / Double(maxWrite)))) 片" : "一次写完")")
+        setState(.connecting)
+
+        m.onAuth = { [weak self, weak m] in
+            guard let self = self, let m = m else { return }
+            self.append("【模拟】尾插回执 authSuc")
+            m.write(Data("authSuc".utf8))   // 按协议把 authSuc 回给尾插
+            self.authed = true
+            self.startGPS(nil)
+            self.append("【模拟】握手成功 → 开始每秒发帧")
+        }
+
+        setState(.authing)
+        let id = "\(Int(Date().timeIntervalSince1970))_leogps"
+        append("【模拟】写握手 \(id)")
+        m.write(Data(id.utf8))
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.2) { [weak self] in
+            guard let self = self else { return }
+            self.timer?.invalidate()
+            self.timer = nil
+            self.authed = false
+            let ok = m.frames >= 3 && m.badFrames == 0
+            self.append("【模拟】\(label) 结果：收 \(m.frames) 帧 / 坏 \(m.badFrames) 帧 / 写入 \(m.chunks) 次 → \(ok ? "通过" : "失败")")
+            if !m.lastFrame.isEmpty {
+                self.append("【模拟】末帧 \(m.lastFrame.count) 字节 \(m.lastFrame)")
+            }
+            done(ok)
+        }
+    }
+
     // MARK: 生命周期
 
     func start() {
         wantRun = true
         requestLocation()
+        locManager.startUpdatingLocation()
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        // 模拟模式：不走真蓝牙，用内置模拟尾插把整个协议链路跑一遍
+        if ProcessInfo.processInfo.arguments.contains("-mockDongle") {
+            runMockScenario()
+            return
+        }
+
         if central == nil {
             central = CBCentralManager(delegate: self, queue: nil)
         } else if central?.state == .poweredOn {
             beginScan()
         }
-        locManager.startUpdatingLocation()
-        UIApplication.shared.isIdleTimerDisabled = true
     }
 
     func restart() {
@@ -633,8 +700,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    private func startGPS(_ peripheral: CBPeripheral) {
-        guard chGPS != nil else {
+    private func startGPS(_ peripheral: CBPeripheral?) {
+        guard chGPS != nil || mock != nil else {
             append("没有 GPS 数据通道，等下一次")
             return
         }
@@ -645,11 +712,19 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             self?.sendOneFrame()
         }
         setState(.running)
-        append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
+        if mock != nil {
+            append("开始发送定位（模拟尾插，每秒 1 条）")
+        } else {
+            append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
+        }
     }
 
     /// 发一帧当前坐标；坐标变化时打日志（限流，避免 GPS 抖动刷屏）
     private func sendOneFrame(forceLog: Bool = false) {
+        if let m = mock {
+            sendMockFrame(m, forceLog: forceLog)
+            return
+        }
         guard let p = target, let ch = chGPS else { return }
         guard let loc = effectiveLocation else {
             append("还没有定位，先不发")
@@ -699,6 +774,29 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             let end = min(off + maxLen, bytes.count)
             p.writeValue(Data(bytes[off..<end]), for: ch, type: gpsWriteType)
             off = end
+        }
+    }
+
+    /// 模拟模式下走同一条组帧/分片逻辑，只是写入目标是内置模拟尾插
+    private func sendMockFrame(_ m: MockDongle, forceLog: Bool) {
+        let loc = effectiveLocation ?? CLLocation(latitude: 22.543099, longitude: 114.057868)
+        let c = loc.coordinate
+        let data = NMEA.frame(for: loc, at: Date())
+        if !loggedFirstFrame {
+            loggedFirstFrame = true
+            let head = data.prefix(24).map { String(format: "%02X", $0) }.joined(separator: " ")
+            append("首帧 \(data.count) 字节，开头：\(head)")
+        }
+        let bytes = [UInt8](data)
+        var off = 0
+        while off < bytes.count {
+            let end = min(off + max(m.maxWrite, 1), bytes.count)
+            m.write(Data(bytes[off..<end]))
+            off = end
+        }
+        DispatchQueue.main.async {
+            self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
+            self.sentCount += 1
         }
     }
 
