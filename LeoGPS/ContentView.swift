@@ -227,9 +227,24 @@ struct ContentView: View {
                 }
             }
 
+            Button {
+                model.geoFix.toggle()
+                model.applyCoordSysChange()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe.asia.australia")
+                        .font(.system(size: 10))
+                    Text(model.geoFix ? "国内坐标系已纠偏 · 点此改为原样直发"
+                                      : "坐标系原样直发 · 点此开启国内纠偏")
+                        .font(.system(size: 10))
+                    Spacer()
+                }
+                .foregroundColor(ink.opacity(0.4))
+            }
+            .buttonStyle(.plain)
+
             // 旧尾插（串口透传）才会出现：通道不通时一键换下一个写通道
-            if model.legacyActive {
-                HStack(spacing: 6) {
+            if model.legacyActive {                HStack(spacing: 6) {
                     Image(systemName: "cable.connector")
                         .font(.system(size: 11))
                         .foregroundColor(ink.opacity(0.45))

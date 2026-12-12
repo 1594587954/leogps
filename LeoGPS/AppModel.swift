@@ -119,6 +119,65 @@ enum NMEA {
     }
 }
 
+// MARK: - 国内坐标系（GCJ-02 / WGS-84）
+
+/// 高德、Apple 地图在国内用的是 GCJ-02（火星坐标）。尾插喂给 iOS 的坐标会被系统
+/// 当成 WGS-84 再纠偏一次 → 地图上就偏几百米。这里做双向换算：
+/// 选点(GCJ) → 下发前转 WGS-84；系统回传的 WGS-84 → 转回 GCJ 看"别人看到的位置"。
+enum GeoFix {
+    private static let a = 6378245.0
+    private static let ee = 0.00669342162296594323
+
+    static func outOfChina(_ lat: Double, _ lon: Double) -> Bool {
+        lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271
+    }
+
+    private static func transformLat(_ x: Double, _ y: Double) -> Double {
+        var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * Double.pi) + 20.0 * sin(2.0 * x * Double.pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(y * Double.pi) + 40.0 * sin(y / 3.0 * Double.pi)) * 2.0 / 3.0
+        ret += (160.0 * sin(y / 12.0 * Double.pi) + 320.0 * sin(y * Double.pi / 30.0)) * 2.0 / 3.0
+        return ret
+    }
+
+    private static func transformLon(_ x: Double, _ y: Double) -> Double {
+        var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * Double.pi) + 20.0 * sin(2.0 * x * Double.pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(x * Double.pi) + 40.0 * sin(x / 3.0 * Double.pi)) * 2.0 / 3.0
+        ret += (150.0 * sin(x / 12.0 * Double.pi) + 300.0 * sin(x / 30.0 * Double.pi)) * 2.0 / 3.0
+        return ret
+    }
+
+    static func wgs2gcj(_ lat: Double, _ lon: Double) -> CLLocationCoordinate2D {
+        if outOfChina(lat, lon) { return CLLocationCoordinate2D(latitude: lat, longitude: lon) }
+        var dLat = transformLat(lon - 105.0, lat - 35.0)
+        var dLon = transformLon(lon - 105.0, lat - 35.0)
+        let radLat = lat / 180.0 * Double.pi
+        var magic = sin(radLat)
+        magic = 1 - ee * magic * magic
+        let sqrtMagic = sqrt(magic)
+        dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * Double.pi)
+        dLon = (dLon * 180.0) / (a / sqrtMagic * cos(radLat) * Double.pi)
+        return CLLocationCoordinate2D(latitude: lat + dLat, longitude: lon + dLon)
+    }
+
+    /// 逆换算用迭代逼近（没有解析解），8 轮足够收敛到厘米级
+    static func gcj2wgs(_ lat: Double, _ lon: Double) -> CLLocationCoordinate2D {
+        if outOfChina(lat, lon) { return CLLocationCoordinate2D(latitude: lat, longitude: lon) }
+        var wLat = lat
+        var wLon = lon
+        for _ in 0..<8 {
+            let g = wgs2gcj(wLat, wLon)
+            let dLat = g.latitude - lat
+            let dLon = g.longitude - lon
+            if abs(dLat) < 1e-9 && abs(dLon) < 1e-9 { break }
+            wLat -= dLat
+            wLon -= dLon
+        }
+        return CLLocationCoordinate2D(latitude: wLat, longitude: wLon)
+    }
+}
+
 // MARK: - 主控制器
 final class AppModel: NSObject, ObservableObject {
 
@@ -142,6 +201,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var autoCopy = true
     /// 详细日志（每台设备的广播、逐帧十六进制、回执原文）—— 默认关闭，只留有用信息
     @Published var verbose = false
+    /// 国内坐标系纠偏：选点(GCJ-02) 下发前转 WGS-84，避免系统再纠偏导致偏几百米
+    @Published var geoFix = true
     /// 真正写进 NMEA 帧的那个坐标（界面直接显示，避免"以为改了其实没改"）
     @Published var sendingText = "—"
     /// 系统定位接管状态：只有这里显示「已接管」才是真的生效
@@ -337,17 +398,32 @@ final class AppModel: NSObject, ObservableObject {
             && (heads.count > 1 && heads[1].hasPrefix("$GPRMC,"))
             && (heads.allSatisfy { $0.hasSuffix("\r\n") })
 
+        // 坐标系：广州确有数百米偏移，且逆换算必须能回到原点（往返误差 < 1cm）
+        let w = GeoFix.gcj2wgs(23.099857, 113.308411)
+        let back = GeoFix.wgs2gcj(w.latitude, w.longitude)
+        let shiftLat = abs(w.latitude - 23.099857)
+        let shiftLon = abs(w.longitude - 113.308411)
+        let geoOK = abs(back.latitude - 23.099857) < 1e-7
+            && abs(back.longitude - 113.308411) < 1e-7
+            && (shiftLat > 0.001 || shiftLon > 0.001)
+            && GeoFix.outOfChina(51.5, -0.12)
+            && GeoFix.wgs2gcj(51.5, -0.12).latitude == 51.5
+
         append("自检 旧尾插选道 \(legacyOK ? "通过" : "失败")（期望 FF00/FF01 + FF00/FF02）")
         append("自检 兜底选道 \(noiseOK ? "通过" : "失败")（期望 FFE0/FFE1 写、1800/2A00 通知）")
         append("自检 坐标解析 \(coordOK ? "通过" : "失败")")
         append("自检 标准NMEA帧 \(nmeaOK ? "通过" : "失败")（GGA+RMC，校验和+CRLF）")
+        append(String(format: "自检 坐标纠偏 %@（广州偏移 %.5f,%.5f，往返误差 %.7f,%.7f）",
+                      geoOK ? "通过" : "失败", shiftLat, shiftLon,
+                      abs(back.latitude - 23.099857), abs(back.longitude - 113.308411)))
         if !nmeaOK {
             append("自检 标准NMEA帧 明细：\(heads.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " | "))")
         }
         NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:SEARCH_\(coordOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:NMEA_STD_\(nmeaOK ? "PASS" : "FAIL")")
-        return legacyOK && noiseOK && coordOK && nmeaOK
+        NSLog("%@", "LEOGPS_GATE:GEO_\(geoOK ? "PASS" : "FAIL")")
+        return legacyOK && noiseOK && coordOK && nmeaOK && geoOK
     }
 
     /// 校验一条标准 NMEA 语句：`$BODY*hh\r\n`，且 hh 等于 BODY 的逐字节异或。
@@ -494,6 +570,23 @@ final class AppModel: NSObject, ObservableObject {
     /// 手机上最后一次真实定位（供「定位」按钮把地图飞回去）
     var lastKnownCoord: CLLocationCoordinate2D? { lastLocation?.coordinate }
 
+    /// 真正下发给尾插的坐标：选点是 GCJ-02，尾插坐标会被系统当 WGS-84 再纠偏，
+    /// 所以先转成 WGS-84，系统加偏后正好落回选点。
+    private func outbound(_ loc: CLLocation) -> CLLocation {
+        guard geoFix else { return loc }
+        let c = loc.coordinate
+        let w = GeoFix.gcj2wgs(c.latitude, c.longitude)
+        return CLLocation(latitude: w.latitude, longitude: w.longitude)
+    }
+
+    /// 系统给回来的坐标 → 换算成"其他地图上会显示的位置"（GCJ-02）
+    private func displayCoord(_ loc: CLLocation) -> CLLocation {
+        guard geoFix else { return loc }
+        let c = loc.coordinate
+        let g = GeoFix.wgs2gcj(c.latitude, c.longitude)
+        return CLLocation(latitude: g.latitude, longitude: g.longitude)
+    }
+
     func setManualMode(_ on: Bool) {
         manualMode = on
         if on {
@@ -509,8 +602,7 @@ final class AppModel: NSObject, ObservableObject {
         sendBurst()
     }
 
-    func pickManual(_ c: CLLocationCoordinate2D) {
-        manualCoord = c
+    func pickManual(_ c: CLLocationCoordinate2D) {        manualCoord = c
         manualMode = true
         // 坐标一变就重新验真，否则会显示上一次的结论
         sysSwitch = .unknown
@@ -536,6 +628,19 @@ final class AppModel: NSObject, ObservableObject {
             return
         }
         pickManual(c)
+    }
+
+    /// 切换坐标系纠偏后：重新验真 + 立刻重发，免得拿着旧结论骗自己
+    func applyCoordSysChange() {
+        sysSwitch = .unknown
+        sysDelta = -1
+        loggedFirstFrame = false
+        loggedLegacyFrame = false
+        refreshCoordText()
+        append(geoFix ? "坐标系：国内纠偏开（下发前转 WGS-84，地图上才对得上）"
+                      : "坐标系：原样直发（不做换算）")
+        DispatchQueue.main.async { self.evaluateSystemSwitch(immediate: true) }
+        sendBurst()
     }
 
     // MARK: 地图搜索
@@ -612,8 +717,10 @@ final class AppModel: NSObject, ObservableObject {
     /// 否则界面上会出现「未接管 → 已接管」的打脸跳变。
     private func evaluateSystemSwitch(immediate: Bool = false) {
         guard manualMode, let m = manualCoord, let loc = lastLocation else { return }
+        // 比的是"其他地图上会显示的位置"：系统给的是 WGS-84，得先转回 GCJ-02
+        let shown = displayCoord(loc)
         let target = CLLocation(latitude: m.latitude, longitude: m.longitude)
-        let d = target.distance(from: loc)
+        let d = target.distance(from: shown)
         sysDelta = d
 
         let s: SysSwitch
@@ -1227,7 +1334,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         // 旧尾插是串口透传：必须一条一条发完整 NMEA 语句（带校验和 + CRLF）。
         // 发 Leo 那种无换行拼接帧，后级 GPS 芯片永远断不了句，全部当噪声丢弃。
         if chGPS == nil, legacyWrite != nil {
-            let sentences = NMEA.standardSentences(for: loc, at: Date())
+            let sentences = NMEA.standardSentences(for: outbound(loc), at: Date())
             if !loggedLegacyFrame {
                 loggedLegacyFrame = true
                 let first = sentences.first ?? Data()
@@ -1238,11 +1345,16 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             return
         }
 
-        let data = NMEA.frame(for: loc, at: Date())
+        let data = NMEA.frame(for: outbound(loc), at: Date())
         if !loggedFirstFrame {
             loggedFirstFrame = true
             let head = data.prefix(24).map { String(format: "%02X", $0) }.joined(separator: " ")
             appendDetail("首帧 \(data.count) 字节，开头：\(head)")
+            if geoFix {
+                let o = outbound(loc).coordinate
+                appendDetail(String(format: "坐标换算：选点 %.6f,%.6f → 下发(WGS84) %.6f,%.6f",
+                                    loc.coordinate.latitude, loc.coordinate.longitude, o.latitude, o.longitude))
+            }
         }
         writeFrame(data, on: p, ch: ch)
         DispatchQueue.main.async { self.sentCount += 1 }

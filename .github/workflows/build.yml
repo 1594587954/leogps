@@ -123,7 +123,11 @@ jobs:
             echo "GATE FAIL: 旧尾插标准 NMEA 帧（校验和+CRLF）未通过"
             exit 1
           fi
-          echo "GATE PASS: 模拟握手 + 帧完整性 + 旧尾插选道 + 搜索解析 + 标准NMEA帧 全部通过"
+          if ! grep -q "LEOGPS_GATE:GEO_PASS" app.log; then
+            echo "GATE FAIL: 国内坐标系往返换算未通过"
+            exit 1
+          fi
+          echo "GATE PASS: 模拟握手 + 帧完整性 + 旧尾插选道 + 搜索解析 + 标准NMEA帧 + 坐标纠偏 全部通过"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
