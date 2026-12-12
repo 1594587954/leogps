@@ -310,6 +310,7 @@ final class AppModel: NSObject, ObservableObject {
         sysSwitch = .unknown
         sysDelta = -1
         refreshCoordText()
+        DispatchQueue.main.async { self.evaluateSystemSwitch() }
         sendBurst()
     }
 
@@ -321,6 +322,7 @@ final class AppModel: NSObject, ObservableObject {
         sysDelta = -1
         refreshCoordText()
         append(String(format: "手选坐标 %.6f, %.6f", c.latitude, c.longitude))
+        DispatchQueue.main.async { self.evaluateSystemSwitch() }
         sendBurst()
     }
 
@@ -339,6 +341,27 @@ final class AppModel: NSObject, ObservableObject {
             return
         }
         pickManual(c)
+    }
+
+    /// 用最近一次系统定位采样，判断系统定位有没有被尾插接管
+    private func evaluateSystemSwitch() {
+        guard manualMode, let m = manualCoord, let loc = lastLocation else { return }
+        let target = CLLocation(latitude: m.latitude, longitude: m.longitude)
+        let d = target.distance(from: loc)
+        sysDelta = d
+        // 25 米内算已接管；60 米外才算未接管（中间是灰区，防抖）
+        let s: SysSwitch
+        if d < 25 { s = .effective }
+        else if d > 60 { s = .notEffective }
+        else { s = sysSwitch }
+        if s != sysSwitch {
+            sysSwitch = s
+            if s == .effective {
+                append("✅ 系统定位已接管，其他地图也会显示新位置")
+            } else {
+                append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
+            }
+        }
     }
 
     private func refreshCoordText() {
@@ -844,24 +867,7 @@ extension AppModel: CLLocationManagerDelegate {
         DispatchQueue.main.async {
             // 验真：手动模式下，如果系统投递给 App 的定位已经变成手选坐标，
             // 说明尾插已经接管了系统定位 —— 这时别的 App / 地图也会跟着变。
-            if self.manualMode, let m = self.manualCoord {
-                let target = CLLocation(latitude: m.latitude, longitude: m.longitude)
-                let d = target.distance(from: loc)
-                self.sysDelta = d
-                // 25 米内算已接管；60 米外才算未接管（中间是灰区，防抖）
-                let s: SysSwitch
-                if d < 25 { s = .effective }
-                else if d > 60 { s = .notEffective }
-                else { s = self.sysSwitch }
-                if s != self.sysSwitch {
-                    self.sysSwitch = s
-                    if s == .effective {
-                        self.append("✅ 系统定位已接管，其他地图也会显示新位置")
-                    } else {
-                        self.append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
-                    }
-                }
-            }
+            self.evaluateSystemSwitch()
             guard !self.manualMode else { return }
             self.latText = String(format: "%.6f", loc.coordinate.latitude)
             self.lonText = String(format: "%.6f", loc.coordinate.longitude)
