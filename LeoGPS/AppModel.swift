@@ -928,7 +928,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
 
         subscribeIfNeeded(peripheral, chAuthNotify)
 
-        if chAuthWrite != nil && !authed {
+        // 通知通道订好了再握手，否则 authSuc 会打在订阅之前，白丢一次
+        if chAuthWrite != nil && chAuthNotify != nil && !authed {
             handshakeOnce(peripheral)
         }
         if authed { startGPS(peripheral) }
@@ -951,6 +952,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
 
         if chGPS != nil && chAuthWrite != nil {
             append("三个通道齐了，协议匹配（新尾插）")
+            // 有些固件不带 21E2，这时在特征收齐后再补握手
+            if chAuthNotify == nil && !authed { handshakeOnce(peripheral) }
             return
         }
 
