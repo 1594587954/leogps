@@ -11,7 +11,6 @@ struct ContentView: View {
             coordCard
             hintCard
             logCard
-            Spacer(minLength: 0)
         }
         .padding(16)
         .background(Color(red: 0.07, green: 0.08, blue: 0.10).ignoresSafeArea())
@@ -30,35 +29,40 @@ struct ContentView: View {
             .pickerStyle(.segmented)
 
             if model.manualMode {
-                ZStack {
-                    MapPicker(coord: $model.manualCoord,
-                              onPick: { c in model.pickManual(c) },
-                              onCenterChange: { c in model.mapCenter = c })
-                        .frame(height: 190)
-                        .cornerRadius(10)
-                    MapCrosshair()
-                }
-                .frame(height: 190)
+                MapPicker(coord: $model.manualCoord,
+                          onPick: { c in model.pickManual(c) },
+                          onCenterChange: { c in model.mapCenter = c })
+                    .frame(height: 200)
+                    .cornerRadius(10)
+                    .overlay(MapCrosshair())
+                    .overlay(alignment: .bottomLeading) {
+                        Text("拖动地图对准位置")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.55))
+                            .cornerRadius(5)
+                            .padding(6)
+                            .allowsHitTesting(false)
+                    }
 
                 HStack(spacing: 8) {
-                    Text("拖动地图对准位置，点「用中心点」")
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.45))
-                    Spacer()
                     Button("用中心点") { model.useMapCenter() }
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
                         .background(Color(red: 0.15, green: 0.55, blue: 0.95))
-                        .cornerRadius(7)
+                        .cornerRadius(8)
                     Button("用当前定位") { model.useCurrentAsManual() }
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
                         .background(Color.white.opacity(0.14))
-                        .cornerRadius(7)
+                        .cornerRadius(8)
+                    Spacer()
                 }
             }
         }
@@ -140,7 +144,7 @@ struct ContentView: View {
                 }
                 .padding(10)
             }
-            .frame(maxHeight: 200)
+            .frame(maxHeight: .infinity)
             .background(Color.black.opacity(0.35))
             .cornerRadius(12)
             .onChange(of: model.logLines.count) { count in
@@ -149,6 +153,7 @@ struct ContentView: View {
                 }
             }
         }
+        .frame(maxHeight: .infinity)
     }
 
     private func row(_ label: String, _ value: String) -> some View {

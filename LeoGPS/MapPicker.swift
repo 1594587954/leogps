@@ -25,7 +25,7 @@ struct MapPicker: UIViewRepresentable {
         mv.addGestureRecognizer(tap)
 
         let center = coord ?? CLLocationCoordinate2D(latitude: 23.129, longitude: 113.264)
-        let span = coord == nil ? 200_000.0 : 1_500.0
+        let span = coord == nil ? 200_000.0 : 2_500.0
         mv.setRegion(MKCoordinateRegion(center: center,
                                         latitudinalMeters: span,
                                         longitudinalMeters: span),
