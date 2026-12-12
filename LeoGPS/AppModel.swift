@@ -88,6 +88,35 @@ enum NMEA {
         if min >= 60.0 { min = 59.999999 }
         return String(format: "%0\(digits)d%09.6f", deg, min)
     }
+
+    /// 校验和：`$` 与 `*` 之间所有字符逐字节异或，两位大写十六进制
+    static func checksum(_ body: String) -> String {
+        var x: UInt8 = 0
+        for b in body.utf8 { x ^= b }
+        return String(format: "%02X", x)
+    }
+
+    private static func line(_ body: String) -> Data {
+        Data("$\(body)*\(checksum(body))\r\n".utf8)
+    }
+
+    /// 标准 NMEA 0183 语句（GGA + RMC，各带校验和与 CRLF）。
+    /// 旧尾插（FF00/FF01/FF02）是串口透传模块，后级 GPS 芯片只按 `$…*hh\r\n`
+    /// 断句；没有换行和校验和，整段字节流会被当成噪声丢掉 —— 这就是
+    /// "写成功了但系统定位不动"的真正原因。
+    static func standardSentences(for location: CLLocation, at date: Date) -> [Data] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let c = cal.dateComponents([.hour, .minute, .second, .day, .month, .year], from: date)
+        let time = String(format: "%02d%02d%02d.0", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+        let dmy = String(format: "%02d%02d%02d", c.day ?? 1, c.month ?? 1, (c.year ?? 2000) % 100)
+        let lat = coord(location.coordinate.latitude, digits: 2)
+        let lon = coord(location.coordinate.longitude, digits: 3)
+
+        let gga = "GPGGA,\(time),\(lat),N,\(lon),E,1,09,0.6,100.0,M,0.0,M,,"
+        let rmc = "GPRMC,\(time),A,\(lat),N,\(lon),E,0.0,0.0,\(dmy),0.0,E,A"
+        return [line(gga), line(rmc)]
+    }
 }
 
 // MARK: - 主控制器
@@ -149,6 +178,12 @@ final class AppModel: NSObject, ObservableObject {
     private var legacyNotify: CBCharacteristic?
     private var legacyChannels: [LegacyChannel] = []
     private var legacyMap: [String: CBCharacteristic] = [:]
+    /// 可写的旧尾插通道按优先级排队（FF02 → FF03 → AE01 → 其它），逐个试
+    private var legacyWriteCandidates: [LegacyChannel] = []
+    private var legacyWriteIndex = 0
+    /// 旧尾插提示（界面只在走旧协议时显示换通道按钮）
+    @Published var legacyActive = false
+    @Published var legacyChannelName = ""
     private var pendingServices = 0
     private var finishedDiscovery = false
     private var handshakeSent = false
@@ -169,6 +204,14 @@ final class AppModel: NSObject, ObservableObject {
     private var lastLogAt = Date.distantPast
     private var loggedFirstFrame = false
     private var loggedMtu = false
+    /// 旧尾插首句是否已落日志
+    private var loggedLegacyFrame = false
+    /// 无响应写缓冲满被跳过的帧数
+    private var writeDrop = 0
+    /// 旧尾插回传帧数
+    private var legacyRxCount = 0
+    /// 验真结论上次写日志的时间（防刷屏）
+    private var lastSysLogAt = Date.distantPast
     /// 模拟尾插（仅 -mockDongle 启动参数下存在）
     private var mock: MockDongle?
     /// 已打过日志的设备（每台只记一次，防止刷屏）
@@ -284,12 +327,35 @@ final class AppModel: NSObject, ObservableObject {
             && AppModel.parseCoord("广州塔") == nil
             && AppModel.parseCoord("200,300") == nil
 
+        // 旧尾插帧：标准 NMEA 0183，必须 "$…*hh\r\n"，且校验和能被独立算法自校验
+        let loc = CLLocation(latitude: 23.113204, longitude: 113.263175)
+        let sents = NMEA.standardSentences(for: loc, at: Date(timeIntervalSince1970: 1_700_000_000))
+        let heads = sents.compactMap { String(data: $0, encoding: .utf8) }
+        let nmeaOK = sents.count == 2
+            && sents.allSatisfy { AppModel.validateNMEA($0) }
+            && (heads.first?.hasPrefix("$GPGGA,") ?? false)
+            && (heads.count > 1 && heads[1].hasPrefix("$GPRMC,"))
+            && (heads.allSatisfy { $0.hasSuffix("\r\n") })
+
         append("自检 旧尾插选道 \(legacyOK ? "通过" : "失败")（期望 FF00/FF01 + FF00/FF02）")
         append("自检 兜底选道 \(noiseOK ? "通过" : "失败")（期望 FFE0/FFE1 写、1800/2A00 通知）")
         append("自检 坐标解析 \(coordOK ? "通过" : "失败")")
+        append("自检 标准NMEA帧 \(nmeaOK ? "通过" : "失败")（GGA+RMC，校验和+CRLF）")
         NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:SEARCH_\(coordOK ? "PASS" : "FAIL")")
-        return legacyOK && noiseOK && coordOK
+        NSLog("%@", "LEOGPS_GATE:NMEA_STD_\(nmeaOK ? "PASS" : "FAIL")")
+        return legacyOK && noiseOK && coordOK && nmeaOK
+    }
+
+    /// 校验一条标准 NMEA 语句：`$BODY*hh\r\n`，且 hh 等于 BODY 的逐字节异或
+    static func validateNMEA(_ d: Data) -> Bool {
+        guard let s = String(data: d, encoding: .utf8),
+              s.hasPrefix("$"), s.hasSuffix("\r\n") else { return false }
+        let body = String(s.dropFirst().dropLast(2))
+        guard let star = body.lastIndex(of: "*") else { return false }
+        let payload = String(body[body.startIndex..<star])
+        let given = String(body[body.index(after: star)...]).uppercased()
+        return given == NMEA.checksum(payload)
     }
 
     /// 跑一轮：模拟尾插回 authSuc → App 进入 1Hz 发帧 → 检查帧数/完整性
@@ -390,6 +456,13 @@ final class AppModel: NSObject, ObservableObject {
         handshakeSent = false
         notifiedOnce = []
         loggedMtu = false
+        loggedLegacyFrame = false
+        writeDrop = 0
+        legacyRxCount = 0
+        legacyWriteCandidates = []
+        legacyWriteIndex = 0
+        legacyActive = false
+        legacyChannelName = ""
         checkedMissing = false
     }
 
@@ -554,7 +627,10 @@ final class AppModel: NSObject, ObservableObject {
         case .effective:
             append("✅ 系统定位已接管，其他地图也会显示新位置")
         case .notEffective:
-            append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
+            if was == .effective || Date().timeIntervalSince(lastSysLogAt) > 10 {
+                append("系统定位仍是真实位置（差 \(Int(d)) 米），还没接管")
+                lastSysLogAt = Date()
+            }
         case .checking:
             if was == .effective { append("等待系统反馈…") }
         case .unknown:
@@ -971,9 +1047,18 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         if chAuthWrite == nil { append("没有 21E1（新协议握手通道）") }
 
         let picked = LegacyPick.pick(legacyChannels)
+        // 可写通道全部排队：透传模块若 FF02 不通，还能一键换 FF03 / AE01
+        legacyWriteCandidates = legacyChannels
+            .filter { $0.canWrite }
+            .sorted { legacyRank($0) < legacyRank($1) }
+        legacyWriteIndex = 0
         if let w = picked.write {
             legacyWrite = legacyMap[w.uuid + "@" + w.service]
+            legacyWriteIndex = legacyWriteCandidates.firstIndex(where: { $0.uuid == w.uuid && $0.service == w.service }) ?? 0
+            legacyActive = true
+            legacyChannelName = "\(w.service)/\(w.uuid)"
             append("旧尾插模式：用 \(w.service)/\(w.uuid) 发数据（\(w.withoutResponse ? "无响应" : "有响应")写）")
+            append("旧尾插帧格式：标准 NMEA 0183（GGA + RMC，带校验和与 CRLF）")
         } else {
             append("⚠️ 没有找到可写特征，发不了定位")
         }
@@ -986,6 +1071,32 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             gpsWriteType = (picked.write?.withoutResponse ?? false) ? .withoutResponse : .withResponse
             startGPS(peripheral)
         }
+    }
+
+    /// 旧尾插写通道优先级：FF00/FF02（透传下行）→ FF00/FF03（配置/备用）→ AE00/AE01 → 其它
+    private func legacyRank(_ c: LegacyChannel) -> Int {
+        if c.service.hasSuffix("FF00") && c.uuid.hasSuffix("FF02") { return 0 }
+        if c.service.hasSuffix("FF00") && c.uuid.hasSuffix("FF03") { return 1 }
+        if c.service.hasSuffix("AE00") && c.uuid.hasSuffix("AE01") { return 2 }
+        if c.service.hasSuffix("FF00") { return 3 }
+        return 4
+    }
+
+    /// 换一个旧尾插写通道（界面上只在旧协议模式出现）
+    func cycleLegacyChannel() {
+        guard !legacyWriteCandidates.isEmpty else {
+            append("没有其它可写通道可选")
+            return
+        }
+        legacyWriteIndex = (legacyWriteIndex + 1) % legacyWriteCandidates.count
+        let c = legacyWriteCandidates[legacyWriteIndex]
+        legacyWrite = legacyMap[c.uuid + "@" + c.service]
+        gpsWriteType = c.withoutResponse ? .withoutResponse : .withResponse
+        legacyChannelName = "\(c.service)/\(c.uuid)"
+        loggedMtu = false
+        loggedLegacyFrame = false
+        append("旧尾插：改用 \(c.service)/\(c.uuid) 发送（\(c.withoutResponse ? "无响应" : "有响应")写）")
+        sendOneFrame(forceLog: true)
     }
 
     private func handshakeOnce(_ peripheral: CBPeripheral) {
@@ -1021,6 +1132,16 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             append("尾插回执 authSuc")
         } else {
             appendDetail("回执[\(String(characteristic.uuid.uuidString.prefix(8)))] \(text) (\(hex))")
+        }
+
+        // 旧尾插：模块有回传才说明下行被它吃进去了；回传内容还能看出它是纯透传还是自己吐 NMEA
+        if let ln = legacyNotify, characteristic.uuid == ln.uuid {
+            legacyRxCount += 1
+            if legacyRxCount <= 3 {
+                let asc = String(data: data.prefix(48), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                append("旧尾插回传 \(data.count) 字节：\(asc.isEmpty ? hex.prefix(60).description : asc)")
+            }
         }
 
         if !authed, text.contains("authSuc") {
@@ -1095,6 +1216,20 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
         }
 
+        // 旧尾插是串口透传：必须一条一条发完整 NMEA 语句（带校验和 + CRLF）。
+        // 发 Leo 那种无换行拼接帧，后级 GPS 芯片永远断不了句，全部当噪声丢弃。
+        if chGPS == nil, legacyWrite != nil {
+            let sentences = NMEA.standardSentences(for: loc, at: Date())
+            if !loggedLegacyFrame {
+                loggedLegacyFrame = true
+                let first = sentences.first ?? Data()
+                appendDetail("旧尾插首句 \(first.count) 字节：\(String(data: first, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")")
+            }
+            for s in sentences { writeFrame(s, on: p, ch: ch) }
+            DispatchQueue.main.async { self.sentCount += 1 }
+            return
+        }
+
         let data = NMEA.frame(for: loc, at: Date())
         if !loggedFirstFrame {
             loggedFirstFrame = true
@@ -1107,6 +1242,14 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     /// 按蓝牙单包上限分片写（138 字节 > MTU 时，整包写会被直接拒收 —— 这是"发了没生效"的头号原因）
     private func writeFrame(_ data: Data, on p: CBPeripheral, ch: CBCharacteristic) {
+        // 无响应写有发送缓冲，满了继续写会静默丢包 → 丢掉半条语句，芯片就整句作废
+        if gpsWriteType == .withoutResponse && !p.canSendWriteWithoutResponse {
+            writeDrop += 1
+            if writeDrop == 1 || writeDrop % 20 == 0 {
+                appendDetail("发送缓冲满，已跳过 \(writeDrop) 帧（无响应写丢包会毁掉整条 NMEA 语句）")
+            }
+            return
+        }
         let maxLen = p.maximumWriteValueLength(for: gpsWriteType)
         if !loggedMtu {
             loggedMtu = true

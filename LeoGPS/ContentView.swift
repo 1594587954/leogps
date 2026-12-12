@@ -227,34 +227,44 @@ struct ContentView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    model.useMapCenter()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "location.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("用中心点发送")
-                            .font(.system(size: 15, weight: .semibold))
+            // 旧尾插（串口透传）才会出现：通道不通时一键换下一个写通道
+            if model.legacyActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "cable.connector")
+                        .font(.system(size: 11))
+                        .foregroundColor(ink.opacity(0.45))
+                    Text("旧尾插 \(model.legacyChannelName)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(ink.opacity(0.5))
+                    Spacer()
+                    Button {
+                        model.cycleLegacyChannel()
+                    } label: {
+                        Text("换通道")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(teal)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(teal.opacity(0.12))
+                            .cornerRadius(8)
                     }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(teal)
-                    .cornerRadius(12)
                 }
+            }
 
-                Button {
-                    model.useCurrentAsManual()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(ink.opacity(0.7))
-                        .frame(width: 44, height: 42)
-                        .background(Color(red: 0.94, green: 0.95, blue: 0.96))
-                        .cornerRadius(12)
+            Button {
+                model.useMapCenter()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "location.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("用中心点发送")
+                        .font(.system(size: 15, weight: .semibold))
                 }
-                .accessibilityLabel("用手机当前真实位置")
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(teal)
+                .cornerRadius(12)
             }
         }
         .padding(14)
