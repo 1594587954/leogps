@@ -341,21 +341,29 @@ final class AppModel: NSObject, ObservableObject {
         append("自检 兜底选道 \(noiseOK ? "通过" : "失败")（期望 FFE0/FFE1 写、1800/2A00 通知）")
         append("自检 坐标解析 \(coordOK ? "通过" : "失败")")
         append("自检 标准NMEA帧 \(nmeaOK ? "通过" : "失败")（GGA+RMC，校验和+CRLF）")
+        if !nmeaOK {
+            append("自检 标准NMEA帧 明细：\(heads.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " | "))")
+        }
         NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:SEARCH_\(coordOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:NMEA_STD_\(nmeaOK ? "PASS" : "FAIL")")
         return legacyOK && noiseOK && coordOK && nmeaOK
     }
 
-    /// 校验一条标准 NMEA 语句：`$BODY*hh\r\n`，且 hh 等于 BODY 的逐字节异或
+    /// 校验一条标准 NMEA 语句：`$BODY*hh\r\n`，且 hh 等于 BODY 的逐字节异或。
+    /// 注意必须按字节判断：Swift 把 "\r\n" 当成**一个** Character，
+    /// 用 dropLast(2) 会多砍一个字符，校验和永远对不上。
     static func validateNMEA(_ d: Data) -> Bool {
-        guard let s = String(data: d, encoding: .utf8),
-              s.hasPrefix("$"), s.hasSuffix("\r\n") else { return false }
-        let body = String(s.dropFirst().dropLast(2))
-        guard let star = body.lastIndex(of: "*") else { return false }
-        let payload = String(body[body.startIndex..<star])
-        let given = String(body[body.index(after: star)...]).uppercased()
-        return given == NMEA.checksum(payload)
+        let b = [UInt8](d)
+        guard b.count > 6,
+              b.first == 0x24,                       // '$'
+              b[b.count - 2] == 0x0D,                // CR
+              b[b.count - 1] == 0x0A else { return false }  // LF
+        guard let star = b.lastIndex(of: 0x2A), star > 1, star + 3 <= b.count else { return false }
+        guard let given = String(bytes: b[(star + 1)..<(star + 3)], encoding: .ascii) else { return false }
+        var x: UInt8 = 0
+        for c in b[1..<star] { x ^= c }
+        return given.uppercased() == String(format: "%02X", x)
     }
 
     /// 跑一轮：模拟尾插回 authSuc → App 进入 1Hz 发帧 → 检查帧数/完整性
