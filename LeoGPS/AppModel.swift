@@ -51,7 +51,15 @@ struct LegacyChannel: Equatable {
     let service: String
     let canWrite: Bool
     let canNotify: Bool
+    let withResponse: Bool
     let withoutResponse: Bool
+}
+
+struct LegacyWriteOption {
+    let channel: LegacyChannel
+    let withoutResponse: Bool
+    var writeType: CBCharacteristicWriteType { withoutResponse ? .withoutResponse : .withResponse }
+    var modeName: String { withoutResponse ? "无响应" : "有响应" }
 }
 
 enum LegacyPick {
@@ -62,6 +70,18 @@ enum LegacyPick {
         let write = writable.first { $0.uuid.hasSuffix("FF01") } ?? writable.first
         let notify = notifyable.first { $0.uuid.hasSuffix("FF02") } ?? notifyable.first
         return (write, notify)
+    }
+
+    static func writeOptions(for channel: LegacyChannel) -> [LegacyWriteOption] {
+        var options: [LegacyWriteOption] = []
+        // Try the captured LBS-style Write Command first on dual-mode ports.
+        if channel.withoutResponse {
+            options.append(LegacyWriteOption(channel: channel, withoutResponse: true))
+        }
+        if channel.withResponse {
+            options.append(LegacyWriteOption(channel: channel, withoutResponse: false))
+        }
+        return options
     }
 }
 
@@ -243,7 +263,7 @@ final class AppModel: NSObject, ObservableObject {
     private var legacyChannels: [LegacyChannel] = []
     private var legacyMap: [String: CBCharacteristic] = [:]
     /// 可写的旧尾插通道按优先级排队（FF02 → FF03 → AE01 → 其它），逐个试
-    private var legacyWriteCandidates: [LegacyChannel] = []
+    private var legacyWriteCandidates: [LegacyWriteOption] = []
     private var legacyWriteIndex = 0
     /// 旧尾插自动换通道的兜底任务
     private var legacyFallback: DispatchWorkItem?
@@ -390,20 +410,25 @@ final class AppModel: NSObject, ObservableObject {
     private func logicSelftest() -> Bool {
         // 旧尾插：FF00 服务下 FF01 可写、FF02 可通知，另有一个噪声特征
         let cands = [
-            LegacyChannel(uuid: "FF01", service: "FF00", canWrite: true, canNotify: false, withoutResponse: true),
-            LegacyChannel(uuid: "FF02", service: "FF00", canWrite: false, canNotify: true, withoutResponse: false),
-            LegacyChannel(uuid: "FF03", service: "FF00", canWrite: true, canNotify: true, withoutResponse: false)
+            LegacyChannel(uuid: "FF01", service: "FF00", canWrite: true, canNotify: false, withResponse: false, withoutResponse: true),
+            LegacyChannel(uuid: "FF02", service: "FF00", canWrite: false, canNotify: true, withResponse: false, withoutResponse: false),
+            LegacyChannel(uuid: "FF03", service: "FF00", canWrite: true, canNotify: true, withResponse: false, withoutResponse: true)
         ]
         let picked = LegacyPick.pick(cands)
         let legacyOK = picked.write?.uuid == "FF01" && picked.notify?.uuid == "FF02"
 
         // 只有噪声特征时也不能崩，得挑出能用的
         let noise = [
-            LegacyChannel(uuid: "2A00", service: "1800", canWrite: false, canNotify: true, withoutResponse: false),
-            LegacyChannel(uuid: "FFE1", service: "FFE0", canWrite: true, canNotify: true, withoutResponse: false)
+            LegacyChannel(uuid: "2A00", service: "1800", canWrite: false, canNotify: true, withResponse: false, withoutResponse: false),
+            LegacyChannel(uuid: "FFE1", service: "FFE0", canWrite: true, canNotify: true, withResponse: true, withoutResponse: false)
         ]
         let p2 = LegacyPick.pick(noise)
         let noiseOK = p2.write?.uuid == "FFE1" && p2.notify?.uuid == "2A00"
+
+        let dualWrite = LegacyChannel(uuid: "FF02", service: "FF00", canWrite: true,
+                                      canNotify: false, withResponse: true, withoutResponse: true)
+        let modeNames = LegacyPick.writeOptions(for: dualWrite).map(\.modeName)
+        let writeModesOK = modeNames == ["无响应", "有响应"]
 
         let coordOK = AppModel.parseCoord("23.1291,113.2644") != nil
             && AppModel.parseCoord("23.1291 113.2644") != nil
@@ -433,6 +458,7 @@ final class AppModel: NSObject, ObservableObject {
 
         append("自检 旧尾插选道 \(legacyOK ? "通过" : "失败")（期望 FF00/FF01 + FF00/FF02）")
         append("自检 兜底选道 \(noiseOK ? "通过" : "失败")（期望 FFE0/FFE1 写、1800/2A00 通知）")
+        append("自检 旧尾插双写模式 \(writeModesOK ? "通过" : "失败")（FF02 先无响应、再有响应）")
         append("自检 坐标解析 \(coordOK ? "通过" : "失败")")
         append("自检 标准NMEA帧 \(nmeaOK ? "通过" : "失败")（GGA+RMC，校验和+CRLF）")
         append(String(format: "自检 坐标纠偏 %@（广州偏移 %.5f,%.5f，往返误差 %.7f,%.7f）",
@@ -441,11 +467,11 @@ final class AppModel: NSObject, ObservableObject {
         if !nmeaOK {
             append("自检 标准NMEA帧 明细：\(heads.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " | "))")
         }
-        NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK ? "PASS" : "FAIL")")
+        NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK && writeModesOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:SEARCH_\(coordOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:NMEA_STD_\(nmeaOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:GEO_\(geoOK ? "PASS" : "FAIL")")
-        return legacyOK && noiseOK && coordOK && nmeaOK && geoOK
+        return legacyOK && noiseOK && writeModesOK && coordOK && nmeaOK && geoOK
     }
 
     /// 校验一条标准 NMEA 语句：`$BODY*hh\r\n`，且 hh 等于 BODY 的逐字节异或。
@@ -1143,6 +1169,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                                        service: String(service.uuid.uuidString.uppercased().prefix(8)),
                                        canWrite: c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse),
                                        canNotify: c.properties.contains(.notify) || c.properties.contains(.indicate),
+                                       withResponse: c.properties.contains(.write),
                                        withoutResponse: c.properties.contains(.writeWithoutResponse))
                 if ch.canWrite || ch.canNotify, !legacyChannels.contains(where: { $0.uuid == ch.uuid && $0.service == ch.service }) {
                     legacyChannels.append(ch)
@@ -1157,8 +1184,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         if chAuthWrite != nil && chAuthNotify != nil && !authed {
             handshakeOnce(peripheral)
         }
-        if authed { startGPS(peripheral) }
-
         if pendingServices == 0 { finishDiscovery(peripheral) }
     }
 
@@ -1179,6 +1204,9 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             append("三个通道齐了，协议匹配（新尾插）")
             // 有些固件不带 21E2，这时在特征收齐后再补握手
             if chAuthNotify == nil && !authed { handshakeOnce(peripheral) }
+            // authSuc may arrive before the last service's characteristics.
+            // Start only once, after discovery has established the full route.
+            if authed { startGPS(peripheral) }
             return
         }
 
@@ -1195,13 +1223,20 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
 
         let picked = LegacyPick.pick(legacyChannels)
         // 可写通道全部排队：透传模块若 FF02 不通，还能一键换 FF03 / AE01
-        legacyWriteCandidates = legacyChannels
+        let sortedChannels = legacyChannels
             .filter { $0.canWrite }
             .sorted { legacyRank($0) < legacyRank($1) }
+        legacyWriteCandidates = sortedChannels.flatMap { LegacyPick.writeOptions(for: $0) }
         legacyWriteIndex = 0
         if let w = picked.write {
-            legacyWrite = legacyMap[w.uuid + "@" + w.service]
-            legacyWriteIndex = legacyWriteCandidates.firstIndex(where: { $0.uuid == w.uuid && $0.service == w.service }) ?? 0
+            legacyWriteIndex = legacyWriteCandidates.firstIndex(where: {
+                $0.channel.uuid == w.uuid && $0.channel.service == w.service
+            }) ?? 0
+            if !legacyWriteCandidates.isEmpty {
+                let option = legacyWriteCandidates[legacyWriteIndex]
+                legacyWrite = legacyMap[option.channel.uuid + "@" + option.channel.service]
+                gpsWriteType = option.writeType
+            }
             legacyActive = true
             legacyChannelName = "\(w.service)/\(w.uuid)"
             append("旧尾插模式：用 \(w.service)/\(w.uuid) 发数据")
@@ -1213,14 +1248,9 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             legacyNotify = legacyMap[n.uuid + "@" + n.service]
             subscribeIfNeeded(peripheral, legacyNotify)
         }
-        if let w = picked.write {
-            // 能「有响应写」就别用无响应：透传模块丢一片，整句校验和就废
-            if let ch = legacyMap[w.uuid + "@" + w.service] {
-                gpsWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
-            } else {
-                gpsWriteType = w.withoutResponse ? .withoutResponse : .withResponse
-            }
-            append("旧尾插写入方式：\(gpsWriteType == .withResponse ? "有响应（每句等回执）" : "无响应（只能发，靠不丢片）")")
+        if !legacyWriteCandidates.isEmpty {
+            let option = legacyWriteCandidates[legacyWriteIndex]
+            append("旧尾插写入方式：\(option.modeName)（每句完整写入）")
         }
         if legacyWrite != nil {
             authed = true      // 旧尾插没有握手，直接发
@@ -1242,20 +1272,17 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func cycleLegacyChannel(silent: Bool = false) {
         guard !legacyWriteCandidates.isEmpty else { return }
         legacyWriteIndex = (legacyWriteIndex + 1) % legacyWriteCandidates.count
-        let c = legacyWriteCandidates[legacyWriteIndex]
+        let option = legacyWriteCandidates[legacyWriteIndex]
+        let c = option.channel
         legacyWrite = legacyMap[c.uuid + "@" + c.service]
-        if let ch = legacyWrite {
-            gpsWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
-        } else {
-            gpsWriteType = c.withoutResponse ? .withoutResponse : .withResponse
-        }
+        gpsWriteType = option.writeType
         legacyChannelName = "\(c.service)/\(c.uuid)"
         loggedMtu = false
         loggedLegacyFrame = false
         if silent {
-            append("旧尾插 20 秒没被采纳，自动改用 \(c.service)/\(c.uuid)")
+            append("旧尾插 20 秒没被采纳，自动改用 \(c.service)/\(c.uuid)（\(option.modeName)写）")
         } else {
-            append("旧尾插：改用 \(c.service)/\(c.uuid) 发送")
+            append("旧尾插：改用 \(c.service)/\(c.uuid)（\(option.modeName)写）发送")
         }
         sendOneFrame(forceLog: true)
     }
@@ -1296,7 +1323,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             guard let self = self, let p = peripheral, !self.authed, self.chGPS != nil else { return }
             self.append("没等到 authSuc，直接开始发送")
             self.authed = true
-            self.startGPS(p)
+            if self.finishedDiscovery { self.startGPS(p) }
         }
         authFallback = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: w)
@@ -1331,7 +1358,11 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                 peripheral.writeValue(Data("authSuc".utf8), for: c, type: .withResponse)
             }
             setState(.running)
-            startGPS(peripheral)
+            if finishedDiscovery {
+                startGPS(peripheral)
+            } else {
+                append("收到握手回执，等待服务发现完成")
+            }
         }
     }
 
@@ -1348,14 +1379,13 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     private func startGPS(_ peripheral: CBPeripheral?) {
+        guard timer == nil else { return }
         guard chGPS != nil || legacyWrite != nil || mock != nil else {
             append("没有 GPS 数据通道，等下一次")
             return
         }
         discoverWatchdog?.cancel()
-        timer?.invalidate()
         let writeType = gpsWriteType
-        let wasRunning = state == .running
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sendOneFrame()
         }
@@ -1364,7 +1394,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             append("开始发送定位（模拟尾插，每秒 1 条）")
         } else if chGPS == nil, legacyWrite != nil {
             append("开始发送定位（旧尾插通道，每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
-        } else if !wasRunning {
+        } else {
             append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
         }
         // 握手成功立即补一帧，别让设备干等第一个整秒
