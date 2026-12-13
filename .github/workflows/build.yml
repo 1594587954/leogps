@@ -54,6 +54,18 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build
 
+      - name: Run domain unit tests
+        run: |
+          TEST_DEVICE=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          xcodebuild test \
+            -project LeoGPS.xcodeproj \
+            -scheme LeoGPS \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$TEST_DEVICE" \
+            -derivedDataPath test-build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
       - name: Run in simulator and screenshot
         run: |
           set -x

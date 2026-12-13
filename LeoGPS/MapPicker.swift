@@ -6,6 +6,7 @@ import MapKit
 /// `land/latToken` 用于「定位真的生效」时把地图挪过去 + 落点波纹动画。
 struct MapPicker: UIViewRepresentable {
     @Binding var coord: CLLocationCoordinate2D?
+    var actual: CLLocationCoordinate2D? = nil
     var focus: CLLocationCoordinate2D? = nil
     var focusToken: Int = 0
     var land: CLLocationCoordinate2D? = nil
@@ -60,6 +61,8 @@ struct MapPicker: UIViewRepresentable {
             context.coordinator.drop(mv, at: c)
         }
 
+        context.coordinator.updateActualLocation(mv, coordinate: actual)
+
         let existing = mv.annotations.compactMap { $0 as? MKPointAnnotation }
         if !existing.isEmpty { mv.removeAnnotations(existing) }
     }
@@ -69,6 +72,7 @@ struct MapPicker: UIViewRepresentable {
         weak var mapView: MKMapView?
         var lastFocusToken = 0
         var lastLandToken = 0
+        private var actualMarker: ActualLocationMark?
 
         init(_ p: MapPicker) { parent = p }
 
@@ -81,8 +85,26 @@ struct MapPicker: UIViewRepresentable {
             guard let mv = mapView else { return }
             let pt = g.location(in: mv)
             let c = mv.convert(pt, toCoordinateFrom: mv)
+            mv.setRegion(MKCoordinateRegion(center: c, span: mv.region.span), animated: true)
             parent.coord = c
             parent.onPick(c)
+        }
+
+        func updateActualLocation(_ mapView: MKMapView, coordinate: CLLocationCoordinate2D?) {
+            guard let coordinate else {
+                if let actualMarker { mapView.removeAnnotation(actualMarker) }
+                actualMarker = nil
+                return
+            }
+            if let actualMarker {
+                let changed = abs(actualMarker.coordinate.latitude - coordinate.latitude) > 1e-8
+                    || abs(actualMarker.coordinate.longitude - coordinate.longitude) > 1e-8
+                if changed { actualMarker.coordinate = coordinate }
+            } else {
+                let marker = ActualLocationMark(coordinate)
+                actualMarker = marker
+                mapView.addAnnotation(marker)
+            }
         }
 
         func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
@@ -110,6 +132,13 @@ struct MapPicker: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if annotation is ActualLocationMark {
+                let view = mapView.dequeueReusableAnnotationView(withIdentifier: ActualLocationView.reuseID)
+                    as? ActualLocationView ?? ActualLocationView(annotation: annotation,
+                                                                  reuseIdentifier: ActualLocationView.reuseID)
+                view.annotation = annotation
+                return view
+            }
             guard annotation is LandMark else { return nil }
             let v = mapView.dequeueReusableAnnotationView(withIdentifier: LandMarkView.reuseID)
                 as? LandMarkView ?? LandMarkView(annotation: annotation, reuseIdentifier: LandMarkView.reuseID)
@@ -123,6 +152,38 @@ struct MapPicker: UIViewRepresentable {
             }
         }
     }
+}
+
+final class ActualLocationMark: NSObject, MKAnnotation {
+    dynamic var coordinate: CLLocationCoordinate2D
+    init(_ coordinate: CLLocationCoordinate2D) { self.coordinate = coordinate }
+}
+
+final class ActualLocationView: MKAnnotationView {
+    static let reuseID = "actualLocation"
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        frame = CGRect(x: 0, y: 0, width: 24, height: 24)
+        backgroundColor = .clear
+        canShowCallout = false
+        isUserInteractionEnabled = false
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.2
+        layer.shadowRadius = 3
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+
+        let outer = UIView(frame: bounds)
+        outer.backgroundColor = .white
+        outer.layer.cornerRadius = 12
+        addSubview(outer)
+        let dot = UIView(frame: CGRect(x: 5, y: 5, width: 14, height: 14))
+        dot.backgroundColor = UIColor(red: 0.23, green: 0.53, blue: 0.82, alpha: 1)
+        dot.layer.cornerRadius = 7
+        outer.addSubview(dot)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }
 
 /// 落点标记（只用于动画，不是可点的兴趣点）
@@ -146,7 +207,7 @@ final class LandMarkView: MKAnnotationView {
         isUserInteractionEnabled = false
         centerOffset = .zero
 
-        let accent = UIColor(red: 0.96, green: 0.36, blue: 0.25, alpha: 1)
+        let accent = UIColor(red: 0.18, green: 0.40, blue: 0.76, alpha: 1)
 
         halo.path = UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: 24, height: 24)).cgPath
         halo.fillColor = UIColor.black.withAlphaComponent(0.18).cgColor
@@ -204,10 +265,10 @@ struct MapCrosshair: View {
                 .frame(width: 18, height: 18)
                 .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
             Circle()
-                .stroke(Color(red: 0.96, green: 0.36, blue: 0.25), lineWidth: 3)
+                .stroke(Color(red: 0.18, green: 0.40, blue: 0.76), lineWidth: 3)
                 .frame(width: 18, height: 18)
             Circle()
-                .fill(Color(red: 0.91, green: 0.30, blue: 0.24))
+                .fill(Color(red: 0.12, green: 0.57, blue: 0.55))
                 .frame(width: 6, height: 6)
         }
         .frame(width: 34, height: 34)

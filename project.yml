@@ -33,11 +33,28 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leogps.app
-        MARKETING_VERSION: "3.1"
-        CURRENT_PROJECT_VERSION: "23"
+        MARKETING_VERSION: "3.2"
+        CURRENT_PROJECT_VERSION: "24"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+
+  LeoGPSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: LeoGPSTests
+    dependencies:
+      - target: LeoGPS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.leogps.app.tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LeoGPS.app/LeoGPS"
+        BUNDLE_LOADER: "$(TEST_HOST)"
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGNING_ALLOWED: "NO"
 
@@ -48,3 +65,7 @@ schemes:
         LeoGPS: all
     run:
       config: Release
+    test:
+      config: Debug
+      targets:
+        - LeoGPSTests

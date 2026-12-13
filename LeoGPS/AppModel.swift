@@ -5,199 +5,6 @@ import Combine
 import UIKit
 import MapKit
 
-// MARK: - 协议常量（从 sysdiagnose 还原）
-// 匹配一律用字符串包含判断，避免 CBUUID 表示形式差异导致匹配失败
-enum Leo {
-    static let advKey = "AF30"
-    static let svcAuthKey = "FAA1"
-    static let svcGPSKey = "FBB2"
-    static let chAuthWriteKey = "21E1"
-    static let chAuthNotifyKey = "21E2"
-    static let chGPSKey = "32E1"
-}
-
-struct SeenDevice: Identifiable {
-    let id: UUID
-    var name: String
-    var rssi: Int
-    var services: String
-    var lastSeen: Date
-}
-
-enum LinkState: String {
-    case idle = "未连接"
-    case scanning = "搜索中"
-    case connecting = "连接中"
-    case authing = "握手中"
-    case running = "发送中"
-    case waiting = "重连中"
-}
-
-/// 系统定位是否真的被尾插接管（这是「别的 App / 地图也跟着变」的唯一证据）
-enum SysSwitch: String {
-    case unknown = "待检测"
-    case checking = "检测中"
-    case effective = "已接管"
-    case notEffective = "未接管"
-
-    var isGreen: Bool { self == .effective }
-    var isOrange: Bool { self == .notEffective }
-}
-
-/// 旧尾插（LBS）不暴露 32E1/21E1，走 FF00 系特征。
-/// 这里把「挑哪个特征写、订哪个通知」抽成纯函数，方便脱离蓝牙单测。
-struct LegacyChannel: Equatable {
-    let uuid: String      // 8 位短 UUID，大写
-    let service: String
-    let canWrite: Bool
-    let canNotify: Bool
-    let withResponse: Bool
-    let withoutResponse: Bool
-}
-
-struct LegacyWriteOption {
-    let channel: LegacyChannel
-    let withoutResponse: Bool
-    var writeType: CBCharacteristicWriteType { withoutResponse ? .withoutResponse : .withResponse }
-    var modeName: String { withoutResponse ? "无响应" : "有响应" }
-}
-
-enum LegacyPick {
-    /// 写通道优先 FF01，其次任一可写特征；通知优先 FF02，其次任一可通知特征
-    static func pick(_ list: [LegacyChannel]) -> (write: LegacyChannel?, notify: LegacyChannel?) {
-        let writable = list.filter { $0.canWrite }
-        let notifyable = list.filter { $0.canNotify }
-        let write = writable.first { $0.uuid.hasSuffix("FF01") } ?? writable.first
-        let notify = notifyable.first { $0.uuid.hasSuffix("FF02") } ?? notifyable.first
-        return (write, notify)
-    }
-
-    static func writeOptions(for channel: LegacyChannel) -> [LegacyWriteOption] {
-        var options: [LegacyWriteOption] = []
-        // Try the captured LBS-style Write Command first on dual-mode ports.
-        if channel.withoutResponse {
-            options.append(LegacyWriteOption(channel: channel, withoutResponse: true))
-        }
-        if channel.withResponse {
-            options.append(LegacyWriteOption(channel: channel, withoutResponse: false))
-        }
-        return options
-    }
-}
-
-// MARK: - NMEA 组帧
-enum NMEA {
-    static func frame(for location: CLLocation, at date: Date) -> Data {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "UTC")!
-        let c = cal.dateComponents([.hour, .minute, .second, .day, .month, .year], from: date)
-        let time = String(format: "%02d%02d%02d.0", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
-        let dmy = String(format: "%02d%02d%02d", c.day ?? 1, c.month ?? 1, (c.year ?? 2000) % 100)
-        let lat = coord(location.coordinate.latitude, digits: 2)
-        let lon = coord(location.coordinate.longitude, digits: 3)
-
-        let gga = "$GPGGA,\(time),\(lat),N,\(lon),E,1,09,0.6,100.0,M,0.0,M,,"
-        let rmc = "$GPRMC,\(time),A,\(lat),N,\(lon),E,0.0,0.0,\(dmy),0.0,E,A"
-        return Data((gga + rmc).utf8)
-    }
-
-    static func coord(_ value: Double, digits: Int) -> String {
-        let a = abs(value)
-        let deg = Int(a)
-        var min = (a - Double(deg)) * 60.0
-        if min >= 60.0 { min = 59.999999 }
-        return String(format: "%0\(digits)d%09.6f", deg, min)
-    }
-
-    /// 校验和：`$` 与 `*` 之间所有字符逐字节异或，两位大写十六进制
-    static func checksum(_ body: String) -> String {
-        var x: UInt8 = 0
-        for b in body.utf8 { x ^= b }
-        return String(format: "%02X", x)
-    }
-
-    private static func line(_ body: String) -> Data {
-        Data("$\(body)*\(checksum(body))\r\n".utf8)
-    }
-
-    /// 标准 NMEA 0183 语句（GGA + RMC，各带校验和与 CRLF）。
-    /// 旧尾插（FF00/FF01/FF02）是串口透传模块，后级 GPS 芯片只按 `$…*hh\r\n`
-    /// 断句；没有换行和校验和，整段字节流会被当成噪声丢掉 —— 这就是
-    /// "写成功了但系统定位不动"的真正原因。
-    static func standardSentences(for location: CLLocation, at date: Date) -> [Data] {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "UTC")!
-        let c = cal.dateComponents([.hour, .minute, .second, .day, .month, .year], from: date)
-        let time = String(format: "%02d%02d%02d.0", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
-        let dmy = String(format: "%02d%02d%02d", c.day ?? 1, c.month ?? 1, (c.year ?? 2000) % 100)
-        let lat = coord(location.coordinate.latitude, digits: 2)
-        let lon = coord(location.coordinate.longitude, digits: 3)
-
-        let gga = "GPGGA,\(time),\(lat),N,\(lon),E,1,09,0.6,100.0,M,0.0,M,,"
-        let rmc = "GPRMC,\(time),A,\(lat),N,\(lon),E,0.0,0.0,\(dmy),0.0,E,A"
-        return [line(gga), line(rmc)]
-    }
-}
-
-// MARK: - 国内坐标系（GCJ-02 / WGS-84）
-
-/// 高德、Apple 地图在国内用的是 GCJ-02（火星坐标）。尾插喂给 iOS 的坐标会被系统
-/// 当成 WGS-84 再纠偏一次 → 地图上就偏几百米。这里做双向换算：
-/// 选点(GCJ) → 下发前转 WGS-84；系统回传的 WGS-84 → 转回 GCJ 看"别人看到的位置"。
-enum GeoFix {
-    private static let a = 6378245.0
-    private static let ee = 0.00669342162296594323
-
-    static func outOfChina(_ lat: Double, _ lon: Double) -> Bool {
-        lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271
-    }
-
-    private static func transformLat(_ x: Double, _ y: Double) -> Double {
-        var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
-        ret += (20.0 * sin(6.0 * x * Double.pi) + 20.0 * sin(2.0 * x * Double.pi)) * 2.0 / 3.0
-        ret += (20.0 * sin(y * Double.pi) + 40.0 * sin(y / 3.0 * Double.pi)) * 2.0 / 3.0
-        ret += (160.0 * sin(y / 12.0 * Double.pi) + 320.0 * sin(y * Double.pi / 30.0)) * 2.0 / 3.0
-        return ret
-    }
-
-    private static func transformLon(_ x: Double, _ y: Double) -> Double {
-        var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
-        ret += (20.0 * sin(6.0 * x * Double.pi) + 20.0 * sin(2.0 * x * Double.pi)) * 2.0 / 3.0
-        ret += (20.0 * sin(x * Double.pi) + 40.0 * sin(x / 3.0 * Double.pi)) * 2.0 / 3.0
-        ret += (150.0 * sin(x / 12.0 * Double.pi) + 300.0 * sin(x / 30.0 * Double.pi)) * 2.0 / 3.0
-        return ret
-    }
-
-    static func wgs2gcj(_ lat: Double, _ lon: Double) -> CLLocationCoordinate2D {
-        if outOfChina(lat, lon) { return CLLocationCoordinate2D(latitude: lat, longitude: lon) }
-        var dLat = transformLat(lon - 105.0, lat - 35.0)
-        var dLon = transformLon(lon - 105.0, lat - 35.0)
-        let radLat = lat / 180.0 * Double.pi
-        var magic = sin(radLat)
-        magic = 1 - ee * magic * magic
-        let sqrtMagic = sqrt(magic)
-        dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * Double.pi)
-        dLon = (dLon * 180.0) / (a / sqrtMagic * cos(radLat) * Double.pi)
-        return CLLocationCoordinate2D(latitude: lat + dLat, longitude: lon + dLon)
-    }
-
-    /// 逆换算用迭代逼近（没有解析解），8 轮足够收敛到厘米级
-    static func gcj2wgs(_ lat: Double, _ lon: Double) -> CLLocationCoordinate2D {
-        if outOfChina(lat, lon) { return CLLocationCoordinate2D(latitude: lat, longitude: lon) }
-        var wLat = lat
-        var wLon = lon
-        for _ in 0..<8 {
-            let g = wgs2gcj(wLat, wLon)
-            let dLat = g.latitude - lat
-            let dLon = g.longitude - lon
-            if abs(dLat) < 1e-9 && abs(dLon) < 1e-9 { break }
-            wLat -= dLat
-            wLon -= dLon
-        }
-        return CLLocationCoordinate2D(latitude: wLat, longitude: wLon)
-    }
-}
-
 // MARK: - 主控制器
 final class AppModel: NSObject, ObservableObject {
 
@@ -442,7 +249,7 @@ final class AppModel: NSObject, ObservableObject {
         let sents = NMEA.standardSentences(for: loc, at: Date(timeIntervalSince1970: 1_700_000_000))
         let heads = sents.compactMap { String(data: $0, encoding: .utf8) }
         let nmeaOK = sents.count == 2
-            && sents.allSatisfy { AppModel.validateNMEA($0) }
+            && sents.allSatisfy { NMEA.validate($0) }
             && (heads.first?.hasPrefix("$GPGGA,") ?? false)
             && (heads.count > 1 && heads[1].hasPrefix("$GPRMC,"))
             && (heads.allSatisfy { $0.hasSuffix("\r\n") })
@@ -474,22 +281,6 @@ final class AppModel: NSObject, ObservableObject {
         NSLog("%@", "LEOGPS_GATE:NMEA_STD_\(nmeaOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:GEO_\(geoOK ? "PASS" : "FAIL")")
         return legacyOK && noiseOK && writeModesOK && coordOK && nmeaOK && geoOK
-    }
-
-    /// 校验一条标准 NMEA 语句：`$BODY*hh\r\n`，且 hh 等于 BODY 的逐字节异或。
-    /// 注意必须按字节判断：Swift 把 "\r\n" 当成**一个** Character，
-    /// 用 dropLast(2) 会多砍一个字符，校验和永远对不上。
-    static func validateNMEA(_ d: Data) -> Bool {
-        let b = [UInt8](d)
-        guard b.count > 6,
-              b.first == 0x24,                       // '$'
-              b[b.count - 2] == 0x0D,                // CR
-              b[b.count - 1] == 0x0A else { return false }  // LF
-        guard let star = b.lastIndex(of: 0x2A), star > 1, star + 3 <= b.count else { return false }
-        guard let given = String(bytes: b[(star + 1)..<(star + 3)], encoding: .ascii) else { return false }
-        var x: UInt8 = 0
-        for c in b[1..<star] { x ^= c }
-        return given.uppercased() == String(format: "%02X", x)
     }
 
     /// 跑一轮：模拟尾插回 authSuc → App 进入 1Hz 发帧 → 检查帧数/完整性
@@ -621,28 +412,29 @@ final class AppModel: NSObject, ObservableObject {
 
     /// 手机上最后一次真实定位（供「定位」按钮把地图飞回去）
     var lastKnownCoord: CLLocationCoordinate2D? { lastLocation?.coordinate }
+    var lastKnownMapCoordinate: CLLocationCoordinate2D? { lastLocation.map { displayCoord($0).coordinate } }
 
     /// 真正下发给尾插的坐标：选点是 GCJ-02，尾插坐标会被系统当 WGS-84 再纠偏，
     /// 所以先转成 WGS-84，系统加偏后正好落回选点。
     private func outbound(_ loc: CLLocation) -> CLLocation {
         guard geoFix else { return loc }
         let c = loc.coordinate
-        let w = GeoFix.gcj2wgs(c.latitude, c.longitude)
-        return CLLocation(latitude: w.latitude, longitude: w.longitude)
+        let target = GeoCoordinate(c, datum: .gcj02).converted(to: .wgs84)
+        return CLLocation(latitude: target.latitude, longitude: target.longitude)
     }
 
     /// 系统给回来的坐标 → 换算成"其他地图上会显示的位置"（GCJ-02）
     private func displayCoord(_ loc: CLLocation) -> CLLocation {
         guard geoFix else { return loc }
         let c = loc.coordinate
-        let g = GeoFix.wgs2gcj(c.latitude, c.longitude)
-        return CLLocation(latitude: g.latitude, longitude: g.longitude)
+        let shown = GeoCoordinate(c, datum: .wgs84).converted(to: .gcj02)
+        return CLLocation(latitude: shown.latitude, longitude: shown.longitude)
     }
 
     func setManualMode(_ on: Bool) {
         manualMode = on
         if on {
-            if manualCoord == nil { manualCoord = lastLocation?.coordinate }
+            if manualCoord == nil { manualCoord = lastLocation.map { displayCoord($0).coordinate } }
             append("已切换到手动选点")
         } else {
             append("已切换回跟随手机定位")
@@ -670,7 +462,7 @@ final class AppModel: NSObject, ObservableObject {
             append("还没拿到手机定位，稍等")
             return
         }
-        pickManual(loc.coordinate)
+        pickManual(displayCoord(loc).coordinate)
     }
 
     /// 用地图当前中心点作为发送坐标（拖动地图后点这个，不依赖点击手势）
@@ -717,7 +509,7 @@ final class AppModel: NSObject, ObservableObject {
         let req = MKLocalSearch.Request()
         req.naturalLanguageQuery = q
         // 优先在当前位置附近找，找不到再全国范围
-        if let c = lastLocation?.coordinate ?? manualCoord {
+        if let c = lastKnownMapCoordinate ?? manualCoord {
             req.region = MKCoordinateRegion(center: c, latitudinalMeters: 60_000, longitudinalMeters: 60_000)
         }
         MKLocalSearch(request: req).start { [weak self] (resp: MKLocalSearch.Response?, err: Error?) in
@@ -752,14 +544,7 @@ final class AppModel: NSObject, ObservableObject {
 
     /// "23.1291,113.2644" / "23.1291 113.2644" / 带方向的写法
     static func parseCoord(_ s: String) -> CLLocationCoordinate2D? {
-        let t = s.replacingOccurrences(of: "，", with: ",")
-            .replacingOccurrences(of: " ", with: ",")
-            .replacingOccurrences(of: "；", with: ",")
-        let parts = t.split(separator: ",").map { String($0) }.filter { !$0.isEmpty }
-        guard parts.count == 2,
-              let a = Double(parts[0]), let b = Double(parts[1]),
-              abs(a) <= 90, abs(b) <= 180 else { return nil }
-        return CLLocationCoordinate2D(latitude: a, longitude: b)
+        CoordinateInputParser.parse(s)
     }
 
     /// 用最近一次系统定位采样，判断系统定位有没有被尾插接管
@@ -775,17 +560,9 @@ final class AppModel: NSObject, ObservableObject {
         let d = target.distance(from: shown)
         sysDelta = d
 
-        let s: SysSwitch
-        if d < 25 {
-            s = .effective
-        } else if immediate {
-            // 旧采样不足为凭，等系统真正投递新位置再下结论
-            s = sysSwitch.isGreen ? .effective : .checking
-        } else if d > 60 {
-            s = .notEffective
-        } else {
-            s = sysSwitch == .unknown ? .checking : sysSwitch
-        }
+        let s = LocationTakeoverVerifier.evaluate(distanceMeters: d,
+                                                  previous: sysSwitch,
+                                                  immediate: immediate)
 
         guard s != sysSwitch else { return }
         let was = sysSwitch
