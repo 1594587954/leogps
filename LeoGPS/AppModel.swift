@@ -247,6 +247,8 @@ final class AppModel: NSObject, ObservableObject {
     private var legacyWriteIndex = 0
     /// 旧尾插自动换通道的兜底任务
     private var legacyFallback: DispatchWorkItem?
+    /// 已经自动换过几次通道（轮两圈还没生效就停手，别无限折腾）
+    private var legacyChannelTries = 0
     /// 旧尾插提示（界面只在走旧协议时显示换通道按钮）
     @Published var legacyActive = false
     @Published var legacyChannelName = ""
@@ -565,6 +567,7 @@ final class AppModel: NSObject, ObservableObject {
         legacyRxCount = 0
         legacyWriteCandidates = []
         legacyWriteIndex = 0
+        legacyChannelTries = 0
         legacyActive = false
         legacyChannelName = ""
         checkedMissing = false
@@ -1127,7 +1130,10 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             else if u.contains(Leo.chAuthNotifyKey) { chAuthNotify = c }
             else if u.contains(Leo.chGPSKey) {
                 chGPS = c
-                gpsWriteType = c.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+                // 必须走「有响应写」：原版 Nnzs 就是 Write Request。
+                // 无响应写虽然属性上支持，但 138 字节一拆片，中间丢一片整帧就作废，
+                // 表现就是「握手成功、每秒都在发、系统定位纹丝不动」。
+                gpsWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
             }
             // 旧尾插没有 21E1/32E1，先把所有可写/可通知特征收进候选池
             // （Leo 新协议自己的特征要排除，否则会拿握手通道当 GPS 通道写帧）
@@ -1198,7 +1204,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             legacyWriteIndex = legacyWriteCandidates.firstIndex(where: { $0.uuid == w.uuid && $0.service == w.service }) ?? 0
             legacyActive = true
             legacyChannelName = "\(w.service)/\(w.uuid)"
-            append("旧尾插模式：用 \(w.service)/\(w.uuid) 发数据（\(w.withoutResponse ? "无响应" : "有响应")写）")
+            append("旧尾插模式：用 \(w.service)/\(w.uuid) 发数据")
             append("旧尾插帧格式：标准 NMEA 0183（GGA + RMC，带校验和与 CRLF）")
         } else {
             append("⚠️ 没有找到可写特征，发不了定位")
@@ -1207,9 +1213,17 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             legacyNotify = legacyMap[n.uuid + "@" + n.service]
             subscribeIfNeeded(peripheral, legacyNotify)
         }
+        if let w = picked.write {
+            // 能「有响应写」就别用无响应：透传模块丢一片，整句校验和就废
+            if let ch = legacyMap[w.uuid + "@" + w.service] {
+                gpsWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
+            } else {
+                gpsWriteType = w.withoutResponse ? .withoutResponse : .withResponse
+            }
+            append("旧尾插写入方式：\(gpsWriteType == .withResponse ? "有响应（每句等回执）" : "无响应（只能发，靠不丢片）")")
+        }
         if legacyWrite != nil {
             authed = true      // 旧尾插没有握手，直接发
-            gpsWriteType = (picked.write?.withoutResponse ?? false) ? .withoutResponse : .withResponse
             startGPS(peripheral)
             scheduleLegacyFallback()   // 自动兼容：这条通道不通就静默换下一条
         }
@@ -1230,27 +1244,34 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         legacyWriteIndex = (legacyWriteIndex + 1) % legacyWriteCandidates.count
         let c = legacyWriteCandidates[legacyWriteIndex]
         legacyWrite = legacyMap[c.uuid + "@" + c.service]
-        gpsWriteType = c.withoutResponse ? .withoutResponse : .withResponse
+        if let ch = legacyWrite {
+            gpsWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
+        } else {
+            gpsWriteType = c.withoutResponse ? .withoutResponse : .withResponse
+        }
         legacyChannelName = "\(c.service)/\(c.uuid)"
         loggedMtu = false
         loggedLegacyFrame = false
         if silent {
-            appendDetail("旧尾插 20 秒无回传，自动改用 \(c.service)/\(c.uuid)")
+            append("旧尾插 20 秒没被采纳，自动改用 \(c.service)/\(c.uuid)")
         } else {
             append("旧尾插：改用 \(c.service)/\(c.uuid) 发送")
         }
         sendOneFrame(forceLog: true)
     }
 
-    /// 旧尾插自动兼容：静默看 20 秒，上行一直没回传就自动换下一个写通道
+    /// 旧尾插自动兼容：静默看 20 秒，系统定位还没动就换下一个写通道。
+    /// 不能拿「有没有回传」当判据 —— 透传模块常回心跳，会把兜底永久卡死在第一条通道上。
     private func scheduleLegacyFallback() {
         legacyFallback?.cancel()
         guard legacyWriteCandidates.count > 1 else { return }
         let w = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             guard self.legacyWrite != nil, self.target != nil, self.timer != nil else { return }
-            // 已经生效 或 上行有回传 → 当前通道是对的，别再乱换
-            guard self.legacyRxCount == 0, !self.sysSwitch.isGreen else { return }
+            // 真的生效了就停手
+            guard !self.sysSwitch.isGreen else { return }
+            if self.legacyChannelTries >= self.legacyWriteCandidates.count * 2 { return }
+            self.legacyChannelTries += 1
             self.cycleLegacyChannel(silent: true)
             self.scheduleLegacyFallback()
         }
@@ -1334,6 +1355,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         discoverWatchdog?.cancel()
         timer?.invalidate()
         let writeType = gpsWriteType
+        let wasRunning = state == .running
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sendOneFrame()
         }
@@ -1342,9 +1364,11 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             append("开始发送定位（模拟尾插，每秒 1 条）")
         } else if chGPS == nil, legacyWrite != nil {
             append("开始发送定位（旧尾插通道，每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
-        } else {
+        } else if !wasRunning {
             append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
         }
+        // 握手成功立即补一帧，别让设备干等第一个整秒
+        if mock == nil { sendOneFrame() }
     }
 
     /// 发一帧当前坐标；坐标变化时打日志（限流，避免 GPS 抖动刷屏）
@@ -1417,7 +1441,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         let maxLen = p.maximumWriteValueLength(for: gpsWriteType)
         if !loggedMtu {
             loggedMtu = true
-            appendDetail("单包上限 \(maxLen) 字节 / 帧长 \(data.count) 字节 → \(data.count > maxLen ? "分 \(Int(ceil(Double(data.count) / Double(max(maxLen, 1))))) 片" : "一次写完")")
+            // 这条必须留在普通日志里：发了上百条却没生效，第一嫌疑就是帧被拆片丢了
+            append("单包上限 \(maxLen) 字节，帧长 \(data.count) 字节 → \(data.count > maxLen ? "分 \(Int(ceil(Double(data.count) / Double(max(maxLen, 1))))) 片" : "一次写完")")
         }
         if maxLen <= 0 || data.count <= maxLen {
             p.writeValue(data, for: ch, type: gpsWriteType)
