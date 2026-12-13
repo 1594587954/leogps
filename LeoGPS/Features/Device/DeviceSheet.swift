@@ -40,7 +40,7 @@ struct DeviceSheet: View {
                     .listRowBackground(Color.white)
                 }
             }
-            .scrollContentBackground(.hidden)
+            .listStyle(.plain)
             .background(Color(red: 0.96, green: 0.97, blue: 0.99))
             .navigationTitle("附近尾插 · \(model.devices.count)")
             .navigationBarTitleDisplayMode(.inline)
