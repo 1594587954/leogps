@@ -194,6 +194,7 @@ struct ContentView: View {
         switch model.state {
         case .running: teal
         case .connecting, .authing, .scanning, .waiting: Color(red: 0.85, green: 0.56, blue: 0.12)
+        case .diagnosing: blue
         case .idle: muted.opacity(0.65)
         }
     }

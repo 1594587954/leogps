@@ -14,7 +14,7 @@ struct DiagnosticsSheet: View {
             VStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
-                        toggle(model.verbose ? "详细 ✓" : "详细") { model.verbose.toggle() }
+                        toggle(model.verbose ? "蓝牙细节 ✓" : "蓝牙细节") { model.verbose.toggle() }
                         toggle(model.autoCopy ? "自动复制 ✓" : "自动复制") { model.autoCopy.toggle() }
                         toggle(model.geoFix ? "纠偏 ✓" : "纠偏") {
                             model.geoFix.toggle()

@@ -1,3 +1,4 @@
+import CoreBluetooth
 import CoreLocation
 import XCTest
 @testable import LeoGPS
@@ -50,22 +51,18 @@ final class DomainTests: XCTestCase {
         XCTAssertTrue(frame?.contains(",W,") == true)
     }
 
-    func testLegacyCandidateSelectionAndWriteModes() {
-        let channels = [
-            LegacyChannel(uuid: "FF03", service: "FF00", canWrite: true, canNotify: false,
-                          withResponse: false, withoutResponse: true),
-            LegacyChannel(uuid: "FF01", service: "FF00", canWrite: true, canNotify: false,
-                          withResponse: false, withoutResponse: true),
-            LegacyChannel(uuid: "FF02", service: "FF00", canWrite: false, canNotify: true,
-                          withResponse: false, withoutResponse: false)
-        ]
-        let picked = LegacyPick.pick(channels)
-        XCTAssertEqual(picked.write?.uuid, "FF01")
-        XCTAssertEqual(picked.notify?.uuid, "FF02")
-
-        let dualWrite = LegacyChannel(uuid: "FF02", service: "FF00", canWrite: true, canNotify: false,
-                                      withResponse: true, withoutResponse: true)
-        XCTAssertEqual(LegacyPick.writeOptions(for: dualWrite).map(\.modeName), ["无响应", "有响应"])
+    func testLegacyGATTObservationsAreDiagnosticOnly() {
+        let channel = LegacyChannel(uuid: "FF02", service: "FF00", canRead: false, canWrite: true, canNotify: false,
+                                    withResponse: true, withoutResponse: true)
+        XCTAssertTrue(channel.canWrite)
+        XCTAssertTrue(channel.withResponse)
+        XCTAssertTrue(channel.withoutResponse)
+        XCTAssertTrue(LegacyDiagnosticUUID.observedOnLBS123456.contains {
+            $0.service == "AE00" && $0.characteristic == "AE01" && $0.properties == "write-no-response"
+        })
+        XCTAssertTrue(LegacyDiagnosticUUID.observedOnLBS123456.contains {
+            $0.service == "AE00" && $0.characteristic == "AE02" && $0.properties == "notify"
+        })
     }
 
     func testTakeoverThresholdsAndStaleSampleHandling() {
@@ -74,5 +71,19 @@ final class DomainTests: XCTestCase {
         XCTAssertEqual(LocationTakeoverVerifier.evaluate(distanceMeters: 61, previous: .unknown, immediate: false), .notEffective)
         XCTAssertEqual(LocationTakeoverVerifier.evaluate(distanceMeters: 500, previous: .unknown, immediate: true), .checking)
         XCTAssertEqual(LocationTakeoverVerifier.evaluate(distanceMeters: nil, previous: .unknown, immediate: false), .unknown)
+    }
+
+    func testBluetoothTraceFormatterIdentifiesWritePropertiesAndNonMFiErrors() {
+        let properties = CBCharacteristicProperties.write.union(.notify)
+        let formattedProperties = BluetoothTraceFormatter.properties(properties)
+        XCTAssertTrue(formattedProperties.contains("write-response"))
+        XCTAssertTrue(formattedProperties.contains("notify"))
+
+        let error = NSError(domain: "CBATTErrorDomain", code: 5,
+                            userInfo: [NSLocalizedDescriptionKey: "Insufficient Authentication"])
+        let diagnostic = BluetoothTraceFormatter.error(error)
+        XCTAssertTrue(diagnostic.contains("code=5"))
+        XCTAssertTrue(diagnostic.contains("does not prove MFi expiry"))
+        XCTAssertEqual(BluetoothTraceFormatter.hex(Data([0x24, 0x47]), limit: 2), "24 47")
     }
 }

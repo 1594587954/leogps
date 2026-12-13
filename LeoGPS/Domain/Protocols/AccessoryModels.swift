@@ -24,6 +24,7 @@ enum LinkState: String {
     case connecting = "连接中"
     case authing = "握手中"
     case running = "发送中"
+    case diagnosing = "蓝牙诊断"
     case waiting = "重连中"
 }
 /// 系统定位是否真的被尾插接管（这是「别的 App / 地图也跟着变」的唯一证据）
@@ -36,39 +37,29 @@ enum SysSwitch: String {
     var isOrange: Bool { self == .notEffective }
 }
 /// 旧尾插（LBS）不暴露 32E1/21E1，走 FF00 系特征。
-/// 这里把「挑哪个特征写、订哪个通知」抽成纯函数，方便脱离蓝牙单测。
+/// 旧 LBS 当前只记录实际发现的 GATT 属性，不据此推断未知协议。
 struct LegacyChannel: Equatable {
     let uuid: String      // 8 位短 UUID，大写
     let service: String
+    let canRead: Bool
     let canWrite: Bool
     let canNotify: Bool
     let withResponse: Bool
     let withoutResponse: Bool
 }
-struct LegacyWriteOption {
-    let channel: LegacyChannel
-    let withoutResponse: Bool
-    var writeType: CBCharacteristicWriteType { withoutResponse ? .withoutResponse : .withResponse }
-    var modeName: String { withoutResponse ? "无响应" : "有响应" }
+struct LegacyObservedCharacteristic: Equatable {
+    let service: String
+    let characteristic: String
+    let properties: String
 }
-enum LegacyPick {
-    /// 写通道优先 FF01，其次任一可写特征；通知优先 FF02，其次任一可通知特征
-    static func pick(_ list: [LegacyChannel]) -> (write: LegacyChannel?, notify: LegacyChannel?) {
-        let writable = list.filter { $0.canWrite }
-        let notifyable = list.filter { $0.canNotify }
-        let write = writable.first { $0.uuid.hasSuffix("FF01") } ?? writable.first
-        let notify = notifyable.first { $0.uuid.hasSuffix("FF02") } ?? notifyable.first
-        return (write, notify)
-    }
-    static func writeOptions(for channel: LegacyChannel) -> [LegacyWriteOption] {
-        var options: [LegacyWriteOption] = []
-        // Try the captured LBS-style Write Command first on dual-mode ports.
-        if channel.withoutResponse {
-            options.append(LegacyWriteOption(channel: channel, withoutResponse: true))
-        }
-        if channel.withResponse {
-            options.append(LegacyWriteOption(channel: channel, withoutResponse: false))
-        }
-        return options
-    }
+
+enum LegacyDiagnosticUUID {
+    // Exact GATT pairs seen in the supplied LBS123456 trace; these are observations, not a protocol map.
+    static let observedOnLBS123456 = [
+        LegacyObservedCharacteristic(service: "FF00", characteristic: "FF02", properties: "write-no-response"),
+        LegacyObservedCharacteristic(service: "FF00", characteristic: "FF03", properties: "write-no-response"),
+        LegacyObservedCharacteristic(service: "AE00", characteristic: "AE01", properties: "write-no-response"),
+        LegacyObservedCharacteristic(service: "FF00", characteristic: "FF01", properties: "notify"),
+        LegacyObservedCharacteristic(service: "AE00", characteristic: "AE02", properties: "notify")
+    ]
 }

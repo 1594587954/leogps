@@ -66,26 +66,14 @@ final class AppModel: NSObject, ObservableObject {
     private var chAuthWrite: CBCharacteristic?
     private var chAuthNotify: CBCharacteristic?
     private var chGPS: CBCharacteristic?
-    /// 旧尾插（FF00 系）的写 / 通知通道
-    private var legacyWrite: CBCharacteristic?
-    private var legacyNotify: CBCharacteristic?
-    private var legacyChannels: [LegacyChannel] = []
-    private var legacyMap: [String: CBCharacteristic] = [:]
-    /// 可写的旧尾插通道按优先级排队（FF02 → FF03 → AE01 → 其它），逐个试
-    private var legacyWriteCandidates: [LegacyWriteOption] = []
-    private var legacyWriteIndex = 0
-    /// 旧尾插自动换通道的兜底任务
-    private var legacyFallback: DispatchWorkItem?
-    /// 已经自动换过几次通道（轮两圈还没生效就停手，别无限折腾）
-    private var legacyChannelTries = 0
-    /// 旧尾插提示（界面只在走旧协议时显示换通道按钮）
-    @Published var legacyActive = false
-    @Published var legacyChannelName = ""
+    /// 旧 LBS 的 GATT 只用于诊断订阅，不用于猜测写入定位协议。
+    private var legacyNotifies: [String: CBCharacteristic] = [:]
+    private var observedChannels: [LegacyChannel] = []
     private var pendingServices = 0
     private var finishedDiscovery = false
     private var handshakeSent = false
+    private var authReplyPending = false
     private var notifiedOnce = Set<CBUUID>()
-    private var legacyUuidDump = ""
     private var gpsWriteType: CBCharacteristicWriteType = .withResponse
     private var authed = false
     private var timer: Timer?
@@ -101,12 +89,14 @@ final class AppModel: NSObject, ObservableObject {
     private var lastLogAt = Date.distantPast
     private var loggedFirstFrame = false
     private var loggedMtu = false
-    /// 旧尾插首句是否已落日志
-    private var loggedLegacyFrame = false
     /// 无响应写缓冲满被跳过的帧数
     private var writeDrop = 0
     /// 旧尾插回传帧数
     private var legacyRxCount = 0
+    /// ATT 有响应写待回执的负载长度，按 GATT 特征排队。
+    private var pendingWriteSizes: [String: [Int]] = [:]
+    private var writeAckCounts: [String: Int] = [:]
+    private var noResponseWriteCounts: [String: Int] = [:]
     /// 验真结论上次写日志的时间（防刷屏）
     private var lastSysLogAt = Date.distantPast
     /// 模拟尾插（仅 -mockDongle 启动参数下存在）
@@ -206,7 +196,7 @@ final class AppModel: NSObject, ObservableObject {
                 let pass = ok1 && ok2 && logic
                 let m = self.mock
                 self.append(pass
-                    ? "【模拟】自检通过：握手 + 138 字节帧完整 + 旧尾插选道 + 搜索坐标解析 ✓"
+                    ? "【模拟】自检通过：Leo 握手 + 138 字节帧完整 + 未知旧协议禁写 + 搜索坐标解析 ✓"
                     : "【模拟】自检失败，看上面断在哪一步")
                 let marker = "LEOGPS_GATE:MOCK_\(pass ? "PASS" : "FAIL") p1=\(ok1 ? 1 : 0) p2=\(ok2 ? 1 : 0) frames=\(m?.frames ?? 0) bad=\(m?.badFrames ?? 0) chunks=\(m?.chunks ?? 0)"
                 NSLog("%@", marker)
@@ -215,29 +205,13 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    /// 不碰蓝牙的纯逻辑自检：旧尾插特征挑选 + 搜索坐标解析
+    /// 不碰蓝牙的纯逻辑自检：确认未知旧协议不被误选写入 + 搜索坐标解析
     private func logicSelftest() -> Bool {
-        // 旧尾插：FF00 服务下 FF01 可写、FF02 可通知，另有一个噪声特征
-        let cands = [
-            LegacyChannel(uuid: "FF01", service: "FF00", canWrite: true, canNotify: false, withResponse: false, withoutResponse: true),
-            LegacyChannel(uuid: "FF02", service: "FF00", canWrite: false, canNotify: true, withResponse: false, withoutResponse: false),
-            LegacyChannel(uuid: "FF03", service: "FF00", canWrite: true, canNotify: true, withResponse: false, withoutResponse: true)
-        ]
-        let picked = LegacyPick.pick(cands)
-        let legacyOK = picked.write?.uuid == "FF01" && picked.notify?.uuid == "FF02"
-
-        // 只有噪声特征时也不能崩，得挑出能用的
-        let noise = [
-            LegacyChannel(uuid: "2A00", service: "1800", canWrite: false, canNotify: true, withResponse: false, withoutResponse: false),
-            LegacyChannel(uuid: "FFE1", service: "FFE0", canWrite: true, canNotify: true, withResponse: true, withoutResponse: false)
-        ]
-        let p2 = LegacyPick.pick(noise)
-        let noiseOK = p2.write?.uuid == "FFE1" && p2.notify?.uuid == "2A00"
-
-        let dualWrite = LegacyChannel(uuid: "FF02", service: "FF00", canWrite: true,
-                                      canNotify: false, withResponse: true, withoutResponse: true)
-        let modeNames = LegacyPick.writeOptions(for: dualWrite).map(\.modeName)
-        let writeModesOK = modeNames == ["无响应", "有响应"]
+        // UUID 仅供日志识别。未确认协议时不自动选择任何通道写数据。
+        let legacyOK = LegacyDiagnosticUUID.observedOnLBS123456.count == 5
+            && LegacyDiagnosticUUID.observedOnLBS123456.contains {
+                $0.service == "AE00" && $0.characteristic == "AE02" && $0.properties == "notify"
+            }
 
         let coordOK = AppModel.parseCoord("23.1291,113.2644") != nil
             && AppModel.parseCoord("23.1291 113.2644") != nil
@@ -265,9 +239,7 @@ final class AppModel: NSObject, ObservableObject {
             && GeoFix.outOfChina(51.5, -0.12)
             && GeoFix.wgs2gcj(51.5, -0.12).latitude == 51.5
 
-        append("自检 旧尾插选道 \(legacyOK ? "通过" : "失败")（期望 FF00/FF01 + FF00/FF02）")
-        append("自检 兜底选道 \(noiseOK ? "通过" : "失败")（期望 FFE0/FFE1 写、1800/2A00 通知）")
-        append("自检 旧尾插双写模式 \(writeModesOK ? "通过" : "失败")（FF02 先无响应、再有响应）")
+        append("自检 未知旧协议禁写策略 \(legacyOK ? "通过" : "失败")（仅识别 UUID，不猜测通道或帧格式）")
         append("自检 坐标解析 \(coordOK ? "通过" : "失败")")
         append("自检 标准NMEA帧 \(nmeaOK ? "通过" : "失败")（GGA+RMC，校验和+CRLF）")
         append(String(format: "自检 坐标纠偏 %@（广州偏移 %.5f,%.5f，往返误差 %.7f,%.7f）",
@@ -276,11 +248,11 @@ final class AppModel: NSObject, ObservableObject {
         if !nmeaOK {
             append("自检 标准NMEA帧 明细：\(heads.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " | "))")
         }
-        NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK && noiseOK && writeModesOK ? "PASS" : "FAIL")")
+        NSLog("%@", "LEOGPS_GATE:LEGACY_\(legacyOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:SEARCH_\(coordOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:NMEA_STD_\(nmeaOK ? "PASS" : "FAIL")")
         NSLog("%@", "LEOGPS_GATE:GEO_\(geoOK ? "PASS" : "FAIL")")
-        return legacyOK && noiseOK && writeModesOK && coordOK && nmeaOK && geoOK
+        return legacyOK && coordOK && nmeaOK && geoOK
     }
 
     /// 跑一轮：模拟尾插回 authSuc → App 进入 1Hz 发帧 → 检查帧数/完整性
@@ -372,23 +344,19 @@ final class AppModel: NSObject, ObservableObject {
         chAuthWrite = nil
         chAuthNotify = nil
         chGPS = nil
-        legacyWrite = nil
-        legacyNotify = nil
-        legacyChannels = []
-        legacyMap = [:]
+        legacyNotifies = [:]
+        observedChannels = []
         pendingServices = 0
         finishedDiscovery = false
         handshakeSent = false
+        authReplyPending = false
         notifiedOnce = []
         loggedMtu = false
-        loggedLegacyFrame = false
         writeDrop = 0
         legacyRxCount = 0
-        legacyWriteCandidates = []
-        legacyWriteIndex = 0
-        legacyChannelTries = 0
-        legacyActive = false
-        legacyChannelName = ""
+        pendingWriteSizes = [:]
+        writeAckCounts = [:]
+        noResponseWriteCounts = [:]
         checkedMissing = false
     }
 
@@ -397,7 +365,6 @@ final class AppModel: NSObject, ObservableObject {
         discoverWatchdog?.cancel(); discoverWatchdog = nil
         authFallback?.cancel(); authFallback = nil
         connectWatchdog?.cancel(); connectWatchdog = nil
-        legacyFallback?.cancel(); legacyFallback = nil
     }
 
     // MARK: 手动选点
@@ -479,7 +446,6 @@ final class AppModel: NSObject, ObservableObject {
         sysSwitch = .unknown
         sysDelta = -1
         loggedFirstFrame = false
-        loggedLegacyFrame = false
         refreshCoordText()
         append(geoFix ? "坐标系：国内纠偏开（下发前转 WGS-84，地图上才对得上）"
                       : "坐标系：原样直发（不做换算）")
@@ -701,6 +667,10 @@ final class AppModel: NSObject, ObservableObject {
         DispatchQueue.main.async { self.state = s }
     }
 
+    private func bluetoothKey(_ characteristic: CBCharacteristic) -> String {
+        "\(characteristic.service?.uuid.uuidString ?? "?")/\(characteristic.uuid.uuidString)"
+    }
+
     func append(_ line: String) {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -723,6 +693,7 @@ final class AppModel: NSObject, ObservableObject {
 extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        appendDetail("CoreBluetooth 状态 raw=\(central.state.rawValue)，授权 raw=\(CBCentralManager.authorization.rawValue)")
         switch central.state {
         case .poweredOn:
             append("蓝牙已就绪")
@@ -786,9 +757,13 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             if let mf = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, !mf.isEmpty {
                 extra = " 厂商=" + mf.prefix(12).map { String(format: "%02X", $0) }.joined()
             }
+            if advertisementData[CBAdvertisementDataTxPowerLevelKey] is NSNumber {
+                extra += " 广播TxPower=\(advertisementData[CBAdvertisementDataTxPowerLevelKey]!)"
+            }
             let label = name.isEmpty ? "(无名)" : name
             if isLeo || isLBS {
                 append("看到尾插 \(label) \(rssiInt)dBm 服务=[\(advStr)]\(extra)")
+                appendDetail("BLE 广播 connectable=\(advertisementData[CBAdvertisementDataIsConnectable] ?? "unknown"), manufacturerData=\((advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data).map { BluetoothTraceFormatter.hex($0, limit: 32) } ?? "none")")
             } else {
                 appendDetail("其他设备 \(label) \(rssiInt)dBm 服务=[\(advStr)]\(extra)")
             }
@@ -848,6 +823,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectWatchdog?.cancel()
         append("已连接，开始发现全部服务")
+        appendDetail("BLE 连接回调：peripheralState=\(peripheral.state.rawValue)，写入上限 response=\(peripheral.maximumWriteValueLength(for: .withResponse)) / no-response=\(peripheral.maximumWriteValueLength(for: .withoutResponse)) bytes")
         setState(.authing)
         peripheral.discoverServices(nil)
 
@@ -868,7 +844,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
         connectWatchdog?.cancel()
-        append("连接失败：\(error?.localizedDescription ?? "未知")")
+        append("连接失败：\(BluetoothTraceFormatter.error(error).isEmpty ? "未知" : BluetoothTraceFormatter.error(error))")
         blocked[peripheral.identifier] = Date()
         scanWatchdog?.cancel()
         target = nil
@@ -888,7 +864,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         cancelWatchdogs()
         clearChannels()
         target = nil
-        append("连接已断开 \(error?.localizedDescription ?? "")")
+        append("连接已断开 \(BluetoothTraceFormatter.error(error))")
         if wantRun {
             setState(.waiting)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.beginScan() }
@@ -897,7 +873,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let e = error {
-            append("发现服务失败：\(e.localizedDescription)")
+            append("发现服务失败：\(BluetoothTraceFormatter.error(e))")
             return
         }
         guard let services = peripheral.services, !services.isEmpty else {
@@ -918,7 +894,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                     error: Error?) {
         if pendingServices > 0 { pendingServices -= 1 }
         if let e = error {
-            append("服务 \(service.uuid.uuidString) 特征失败：\(e.localizedDescription)")
+            append("服务 \(service.uuid.uuidString) 特征失败：\(BluetoothTraceFormatter.error(e))")
             if pendingServices == 0 { finishDiscovery(peripheral) }
             return
         }
@@ -926,8 +902,10 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             if pendingServices == 0 { finishDiscovery(peripheral) }
             return
         }
-        let shortChars = chars.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
-        appendDetail("特征 \(String(service.uuid.uuidString.prefix(8)))：\(shortChars)")
+        let characteristicDump = chars.map {
+            "\($0.uuid.uuidString)[\(BluetoothTraceFormatter.properties($0.properties))]"
+        }.joined(separator: " | ")
+        appendDetail("GATT 服务 \(service.uuid.uuidString) 特征：\(characteristicDump)")
 
         for c in chars {
             let u = c.uuid.uuidString.uppercased()
@@ -940,29 +918,27 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                 // 表现就是「握手成功、每秒都在发、系统定位纹丝不动」。
                 gpsWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
             }
-            // 旧尾插没有 21E1/32E1，先把所有可写/可通知特征收进候选池
-            // （Leo 新协议自己的特征要排除，否则会拿握手通道当 GPS 通道写帧）
+            // Leo 特征按已还原握手协议处理；其它特征只记录能力并订阅可用回传。
             let isLeoChar = u.contains(Leo.chAuthWriteKey) || u.contains(Leo.chAuthNotifyKey) || u.contains(Leo.chGPSKey)
             if !isLeoChar {
                 let ch = LegacyChannel(uuid: String(u.prefix(8)),
                                        service: String(service.uuid.uuidString.uppercased().prefix(8)),
+                                       canRead: c.properties.contains(.read),
                                        canWrite: c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse),
                                        canNotify: c.properties.contains(.notify) || c.properties.contains(.indicate),
                                        withResponse: c.properties.contains(.write),
                                        withoutResponse: c.properties.contains(.writeWithoutResponse))
-                if ch.canWrite || ch.canNotify, !legacyChannels.contains(where: { $0.uuid == ch.uuid && $0.service == ch.service }) {
-                    legacyChannels.append(ch)
-                    legacyMap[ch.uuid + "@" + ch.service] = c
+                if !observedChannels.contains(where: { $0.uuid == ch.uuid && $0.service == ch.service }) {
+                    observedChannels.append(ch)
+                }
+                if ch.canNotify || c.properties.contains(.indicate) {
+                    legacyNotifies[service.uuid.uuidString + "@" + c.uuid.uuidString] = c
                 }
             }
         }
 
         subscribeIfNeeded(peripheral, chAuthNotify)
-
-        // 通知通道订好了再握手，否则 authSuc 会打在订阅之前，白丢一次
-        if chAuthWrite != nil && chAuthNotify != nil && !authed {
-            handshakeOnce(peripheral)
-        }
+        if pendingServices == 0 { ensureLeoHandshake(peripheral) }
         if pendingServices == 0 { finishDiscovery(peripheral) }
     }
 
@@ -970,123 +946,77 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard let c = c, !notifiedOnce.contains(c.uuid) else { return }
         notifiedOnce.insert(c.uuid)
         peripheral.setNotifyValue(true, for: c)
-        append("已订阅 \(String(c.uuid.uuidString.prefix(8))) 通知")
+        append("请求订阅 \(String(c.uuid.uuidString.prefix(8))) \(c.properties.contains(.indicate) ? "Indicate" : "Notify")，等待系统确认")
     }
 
-    /// 全部服务的特征都到齐后跑一次：判断走新协议（21E1/32E1）还是旧协议（FF00 系）
+    func peripheral(_ peripheral: CBPeripheral,
+                    didUpdateNotificationStateFor characteristic: CBCharacteristic,
+                    error: Error?) {
+        let id = String(characteristic.uuid.uuidString.prefix(8))
+        if let error {
+            append("通知订阅失败 \(id)：\(BluetoothTraceFormatter.error(error))")
+        } else {
+            append(characteristic.isNotifying ? "Notify/Indicate 已启用 \(id)" : "Notify/Indicate 未启用 \(id)")
+            if characteristic.uuid == chAuthNotify?.uuid, characteristic.isNotifying {
+                ensureLeoHandshake(peripheral)
+            }
+        }
+    }
+
+    /// 必须等 iOS 确认 21E2 通知已启用，再发送 Leo 握手，避免丢失 authSuc。
+    private func ensureLeoHandshake(_ peripheral: CBPeripheral) {
+        guard chAuthWrite != nil, let notify = chAuthNotify,
+              notify.isNotifying, !handshakeSent else { return }
+        handshakeOnce(peripheral)
+    }
+
+    /// 服务发现完成后：只对 Leo 的已还原握手协议发送数据；未知设备仅收集 GATT 诊断。
     private func finishDiscovery(_ peripheral: CBPeripheral) {
         guard !finishedDiscovery else { return }
         finishedDiscovery = true
         checkedMissing = true
 
-        if chGPS != nil && chAuthWrite != nil {
+        if chGPS != nil && chAuthWrite != nil && chAuthNotify != nil {
             append("三个通道齐了，协议匹配（新尾插）")
-            // 有些固件不带 21E2，这时在特征收齐后再补握手
-            if chAuthNotify == nil && !authed { handshakeOnce(peripheral) }
-            // authSuc may arrive before the last service's characteristics.
-            // Start only once, after discovery has established the full route.
-            if authed { startGPS(peripheral) }
+            ensureLeoHandshake(peripheral)
+            if authed && !authReplyPending { startGPS(peripheral) }
             return
         }
 
-        // 走到这里说明不是 Leo 新协议。旧尾插必须把真实 UUID 落到日志里，
-        // 否则永远没法适配 —— 这条不受「详细」开关限制。
-        let dump = legacyChannels
-            .map { "\($0.service)/\($0.uuid)\($0.canWrite ? " W" : "")\($0.canNotify ? " N" : "")" }
+        // 非 Leo 设备：记录真实 GATT 清单并订阅所有可用回传，不猜测写入协议。
+        let dump = observedChannels
+            .map { channel in
+                let properties = [
+                    channel.canRead ? "read" : nil,
+                    channel.withResponse ? "write-response" : nil,
+                    channel.withoutResponse ? "write-no-response" : nil,
+                    channel.canNotify ? "notify/indicate" : nil
+                ].compactMap { $0 }.joined(separator: ",")
+                return "\(channel.service)/\(channel.uuid) [\(properties.isEmpty ? "none" : properties)]"
+            }
             .joined(separator: "  ")
-        legacyUuidDump = dump
-        append("这台设备不是 Leo 新协议，特征清单：\(dump.isEmpty ? "（无可用特征）" : dump)")
+        append("这台设备不匹配 Leo 握手协议，GATT 特征：\(dump.isEmpty ? "（无可用特征）" : dump)")
 
         if (peripheral.name ?? deviceName).localizedCaseInsensitiveContains("LBS") {
-            append("MFi 状态检查：已通过 BLE 发现服务；当前 GATT 未提供认证有效期字段，无法判定旧尾插的 MFi 认证是否过期（BLE 连接成功不等于 MFi 认证通过）")
+            append("MFi 状态检查：CoreBluetooth 仅暴露 BLE/GATT；没有 MFi/iAP 认证状态或证书到期 API，当前无法判断认证是否失效")
+            let observed = LegacyDiagnosticUUID.observedOnLBS123456
+                .map { "\($0.service)/\($0.characteristic)=\($0.properties)" }
+                .joined(separator: "、")
+            append("LBS 已观察 GATT 项（用于对照实测清单，不代表协议）：\(observed)")
         }
 
         if chGPS == nil { append("没有 32E1（新协议 GPS 通道）") }
         if chAuthWrite == nil { append("没有 21E1（新协议握手通道）") }
-
-        let picked = LegacyPick.pick(legacyChannels)
-        // 可写通道全部排队：透传模块若 FF02 不通，还能一键换 FF03 / AE01
-        let sortedChannels = legacyChannels
-            .filter { $0.canWrite }
-            .sorted { legacyRank($0) < legacyRank($1) }
-        legacyWriteCandidates = sortedChannels.flatMap { LegacyPick.writeOptions(for: $0) }
-        legacyWriteIndex = 0
-        if let w = picked.write {
-            legacyWriteIndex = legacyWriteCandidates.firstIndex(where: {
-                $0.channel.uuid == w.uuid && $0.channel.service == w.service
-            }) ?? 0
-            if !legacyWriteCandidates.isEmpty {
-                let option = legacyWriteCandidates[legacyWriteIndex]
-                legacyWrite = legacyMap[option.channel.uuid + "@" + option.channel.service]
-                gpsWriteType = option.writeType
-            }
-            legacyActive = true
-            legacyChannelName = "\(w.service)/\(w.uuid)"
-            append("旧尾插模式：用 \(w.service)/\(w.uuid) 发数据")
-            append("旧尾插帧格式：标准 NMEA 0183（GGA + RMC，带校验和与 CRLF）")
-        } else {
-            append("⚠️ 没有找到可写特征，发不了定位")
+        if chAuthNotify == nil { append("没有 21E2（新协议握手回执通道）；不绕过握手发送定位") }
+        let notifyChannels = Array(legacyNotifies.values)
+        for characteristic in notifyChannels {
+            subscribeIfNeeded(peripheral, characteristic)
         }
-        if let n = picked.notify {
-            legacyNotify = legacyMap[n.uuid + "@" + n.service]
-            subscribeIfNeeded(peripheral, legacyNotify)
+        append("LBS123456 协议未知：仅采集 BLE/GATT 诊断，不发送猜测握手或定位数据")
+        if notifyChannels.isEmpty {
+            append("该设备没有 Notify/Indicate 特征；当前无法从 BLE 读取设备回传或认证状态")
         }
-        if !legacyWriteCandidates.isEmpty {
-            let option = legacyWriteCandidates[legacyWriteIndex]
-            append("旧尾插写入方式：\(option.modeName)（每句完整写入）")
-        }
-        if legacyWrite != nil {
-            authed = true      // 旧尾插没有握手，直接发
-            startGPS(peripheral)
-            scheduleLegacyFallback()   // 自动兼容：这条通道不通就静默换下一条
-        }
-    }
-
-    /// 旧尾插写通道优先级：FF00/FF02（透传下行）→ FF00/FF03（配置/备用）→ AE00/AE01 → 其它
-    private func legacyRank(_ c: LegacyChannel) -> Int {
-        if c.service.hasSuffix("FF00") && c.uuid.hasSuffix("FF02") { return 0 }
-        if c.service.hasSuffix("FF00") && c.uuid.hasSuffix("FF03") { return 1 }
-        if c.service.hasSuffix("AE00") && c.uuid.hasSuffix("AE01") { return 2 }
-        if c.service.hasSuffix("FF00") { return 3 }
-        return 4
-    }
-
-    /// 换一个旧尾插写通道。silent = 自动兜底时只写详细日志，不打扰用户
-    func cycleLegacyChannel(silent: Bool = false) {
-        guard !legacyWriteCandidates.isEmpty else { return }
-        legacyWriteIndex = (legacyWriteIndex + 1) % legacyWriteCandidates.count
-        let option = legacyWriteCandidates[legacyWriteIndex]
-        let c = option.channel
-        legacyWrite = legacyMap[c.uuid + "@" + c.service]
-        gpsWriteType = option.writeType
-        legacyChannelName = "\(c.service)/\(c.uuid)"
-        loggedMtu = false
-        loggedLegacyFrame = false
-        if silent {
-            append("旧尾插 20 秒没被采纳，自动改用 \(c.service)/\(c.uuid)（\(option.modeName)写）")
-        } else {
-            append("旧尾插：改用 \(c.service)/\(c.uuid)（\(option.modeName)写）发送")
-        }
-        sendOneFrame(forceLog: true)
-    }
-
-    /// 旧尾插自动兼容：静默看 20 秒，系统定位还没动就换下一个写通道。
-    /// 不能拿「有没有回传」当判据 —— 透传模块常回心跳，会把兜底永久卡死在第一条通道上。
-    private func scheduleLegacyFallback() {
-        legacyFallback?.cancel()
-        guard legacyWriteCandidates.count > 1 else { return }
-        let w = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            guard self.legacyWrite != nil, self.target != nil, self.timer != nil else { return }
-            // 真的生效了就停手
-            guard !self.sysSwitch.isGreen else { return }
-            if self.legacyChannelTries >= self.legacyWriteCandidates.count * 2 { return }
-            self.legacyChannelTries += 1
-            self.cycleLegacyChannel(silent: true)
-            self.scheduleLegacyFallback()
-        }
-        legacyFallback = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w)
+        setState(.diagnosing)
     }
 
     private func handshakeOnce(_ peripheral: CBPeripheral) {
@@ -1098,15 +1028,15 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     private func handshake(_ peripheral: CBPeripheral) {
         guard let c = chAuthWrite else { return }
         let id = "\(Int(Date().timeIntervalSince1970))_leogps"
-        peripheral.writeValue(Data(id.utf8), for: c, type: .withResponse)
-        append("发送握手 \(id)")
+        let payload = Data(id.utf8)
+        pendingWriteSizes[bluetoothKey(c), default: []].append(payload.count)
+        peripheral.writeValue(payload, for: c, type: .withResponse)
+        append("发送握手 \(id) 到 21E1，等待 21E2 的 authSuc")
 
         authFallback?.cancel()
         let w = DispatchWorkItem { [weak self, weak peripheral] in
-            guard let self = self, let p = peripheral, !self.authed, self.chGPS != nil else { return }
-            self.append("没等到 authSuc，直接开始发送")
-            self.authed = true
-            if self.finishedDiscovery { self.startGPS(p) }
+            guard let self = self, !self.authed else { return }
+            self.append("握手超时：未收到 21E2 authSuc，停止发送定位")
         }
         authFallback = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: w)
@@ -1115,17 +1045,25 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard let data = characteristic.value else { return }
+        if let error {
+            append("BLE 收到值失败 \(String(characteristic.uuid.uuidString.prefix(8)))：\(BluetoothTraceFormatter.error(error))")
+            return
+        }
+        guard let data = characteristic.value else {
+            appendDetail("BLE 收到空值 \(String(characteristic.uuid.uuidString.prefix(8)))")
+            return
+        }
         let hex = data.map { String(format: "%02X", $0) }.joined()
         let text = String(data: data, encoding: .utf8) ?? ""
-        if text.contains("authSuc") {
+        let isLeoAuthResponse = characteristic.uuid == chAuthNotify?.uuid && text.contains("authSuc")
+        if isLeoAuthResponse {
             append("尾插回执 authSuc")
         } else {
             appendDetail("回执[\(String(characteristic.uuid.uuidString.prefix(8)))] \(text) (\(hex))")
         }
 
-        // 旧尾插：模块有回传才说明下行被它吃进去了；回传内容还能看出它是纯透传还是自己吐 NMEA
-        if let ln = legacyNotify, characteristic.uuid == ln.uuid {
+        // 未知协议的通知只作记录，不把任意回传解释为 GPS/NMEA 应答。
+        if chGPS == nil && legacyNotifies.values.contains(where: { $0 === characteristic }) {
             legacyRxCount += 1
             if legacyRxCount <= 3 {
                 let asc = String(data: data.prefix(48), encoding: .utf8)?
@@ -1134,18 +1072,17 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             }
         }
 
-        if !authed, text.contains("authSuc") {
+        if !authed, isLeoAuthResponse {
             authed = true
             authFallback?.cancel()
             if let c = chAuthWrite {
-                peripheral.writeValue(Data("authSuc".utf8), for: c, type: .withResponse)
+                let payload = Data("authSuc".utf8)
+                pendingWriteSizes[bluetoothKey(c), default: []].append(payload.count)
+                authReplyPending = true
+                peripheral.writeValue(payload, for: c, type: .withResponse)
+                append("已向 21E1 回写 authSuc，等待 ATT 写回执后启动 GPS")
             }
-            setState(.running)
-            if finishedDiscovery {
-                startGPS(peripheral)
-            } else {
-                append("收到握手回执，等待服务发现完成")
-            }
+            setState(.authing)
         }
     }
 
@@ -1153,17 +1090,51 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard let e = error else { return }
-        let n = writeFail + 1
-        DispatchQueue.main.async { self.writeFail = n }
-        if n <= 5 || n % 30 == 0 {
-            append("⚠️ 写入失败第 \(n) 次：\(e.localizedDescription)（通道 \(String(characteristic.uuid.uuidString.prefix(8)))）")
+        let key = bluetoothKey(characteristic)
+        var queue = pendingWriteSizes[key] ?? []
+        let payloadSize = queue.isEmpty ? nil : queue.removeFirst()
+        pendingWriteSizes[key] = queue.isEmpty ? nil : queue
+        if let error {
+            let n = writeFail + 1
+            DispatchQueue.main.async { self.writeFail = n }
+            if n <= 5 || n % 30 == 0 {
+                append("⚠️ ATT 有响应写失败第 \(n) 次：\(key) payload=\(payloadSize.map { String($0) } ?? "?") bytes；\(BluetoothTraceFormatter.error(error))")
+            }
+            if authReplyPending, characteristic.uuid == chAuthWrite?.uuid {
+                authReplyPending = false
+                authed = false
+                append("authSuc 回写未获 ATT 成功回执，未启动 GPS")
+            }
+            return
         }
+        let n = (writeAckCounts[key] ?? 0) + 1
+        writeAckCounts[key] = n
+        if n <= 3 || n % 30 == 0 {
+            append("ATT 写回执成功 #\(n)：\(key) payload=\(payloadSize.map { String($0) } ?? "?") bytes；只确认 GATT 写入，不代表 GPS 固件已解析/采纳")
+        }
+        if authReplyPending, characteristic.uuid == chAuthWrite?.uuid, payloadSize == Data("authSuc".utf8).count {
+            authReplyPending = false
+            if finishedDiscovery {
+                setState(.running)
+                startGPS(peripheral)
+            } else {
+                append("authSuc ATT 回执成功，等待服务发现完成")
+            }
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        appendDetail("BLE 无响应写缓冲恢复，可继续发送")
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        let ids = invalidatedServices.map { $0.uuid.uuidString }.joined(separator: ", ")
+        append("BLE 服务发生变化：\(ids.isEmpty ? "未知服务" : ids)，当前连接的 GATT 缓存可能已失效")
     }
 
     private func startGPS(_ peripheral: CBPeripheral?) {
         guard timer == nil else { return }
-        guard chGPS != nil || legacyWrite != nil || mock != nil else {
+        guard chGPS != nil || mock != nil else {
             append("没有 GPS 数据通道，等下一次")
             return
         }
@@ -1175,10 +1146,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         setState(.running)
         if mock != nil {
             append("开始发送定位（模拟尾插，每秒 1 条）")
-        } else if chGPS == nil, legacyWrite != nil {
-            append("开始发送定位（旧尾插通道，每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
         } else {
-            append("开始发送定位（每秒 1 条，\(writeType == .withoutResponse ? "无响应" : "有响应")写）")
+            append("开始发送定位（Leo 通道，每秒 1 条，\(writeType == .withResponse ? "有响应" : "无响应")写）")
         }
         // 握手成功立即补一帧，别让设备干等第一个整秒
         if mock == nil { sendOneFrame() }
@@ -1190,7 +1159,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             sendMockFrame(m, forceLog: forceLog)
             return
         }
-        guard let p = target, let ch = (chGPS ?? legacyWrite) else { return }
+        guard let p = target, let ch = chGPS else { return }
         guard let loc = effectiveLocation else {
             append("还没有定位，先不发")
             return
@@ -1210,20 +1179,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         lastSentCoord = c
         DispatchQueue.main.async {
             self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
-        }
-
-        // 旧尾插是串口透传：必须一条一条发完整 NMEA 语句（带校验和 + CRLF）。
-        // 发 Leo 那种无换行拼接帧，后级 GPS 芯片永远断不了句，全部当噪声丢弃。
-        if chGPS == nil, legacyWrite != nil {
-            let sentences = NMEA.standardSentences(for: outbound(loc), at: Date())
-            if !loggedLegacyFrame {
-                loggedLegacyFrame = true
-                let first = sentences.first ?? Data()
-                appendDetail("旧尾插首句 \(first.count) 字节：\(String(data: first, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")")
-            }
-            for s in sentences { writeFrame(s, on: p, ch: ch) }
-            DispatchQueue.main.async { self.sentCount += 1 }
-            return
         }
 
         let data = NMEA.frame(for: outbound(loc), at: Date())
@@ -1256,8 +1211,10 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             loggedMtu = true
             // 这条必须留在普通日志里：发了上百条却没生效，第一嫌疑就是帧被拆片丢了
             append("单包上限 \(maxLen) 字节，帧长 \(data.count) 字节 → \(data.count > maxLen ? "分 \(Int(ceil(Double(data.count) / Double(max(maxLen, 1))))) 片" : "一次写完")")
+            appendDetail("BLE 写参数：\(bluetoothKey(ch))，type=\(gpsWriteType == .withResponse ? "withResponse" : "withoutResponse")，maxWrite=response:\(p.maximumWriteValueLength(for: .withResponse))/noResponse:\(p.maximumWriteValueLength(for: .withoutResponse)) bytes")
         }
         if maxLen <= 0 || data.count <= maxLen {
+            recordWriteAttempt(data, characteristic: ch)
             p.writeValue(data, for: ch, type: gpsWriteType)
             return
         }
@@ -1265,9 +1222,25 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         var off = 0
         while off < bytes.count {
             let end = min(off + maxLen, bytes.count)
-            p.writeValue(Data(bytes[off..<end]), for: ch, type: gpsWriteType)
+            let chunk = Data(bytes[off..<end])
+            recordWriteAttempt(chunk, characteristic: ch)
+            p.writeValue(chunk, for: ch, type: gpsWriteType)
             off = end
         }
+    }
+
+    private func recordWriteAttempt(_ data: Data, characteristic: CBCharacteristic) {
+        let key = bluetoothKey(characteristic)
+        if gpsWriteType == .withResponse {
+            pendingWriteSizes[key, default: []].append(data.count)
+            return
+        }
+        let count = (noResponseWriteCounts[key] ?? 0) + 1
+        noResponseWriteCounts[key] = count
+        if count <= 3 || count % 30 == 0 {
+            append("CoreBluetooth 已提交无响应写 #\(count)：\(key) payload=\(data.count) bytes；BLE 无回执，尾插是否收到/解析未知")
+        }
+        appendDetail("无响应写数据前缀 HEX：\(BluetoothTraceFormatter.hex(data))")
     }
 
     /// 模拟模式下走同一条组帧/分片逻辑，只是写入目标是内置模拟尾插
