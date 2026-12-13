@@ -34,7 +34,6 @@ enum SysSwitch: String {
     case effective = "已接管"
     case notEffective = "未接管"
     var isGreen: Bool { self == .effective }
-    var isOrange: Bool { self == .notEffective }
 }
 /// 旧尾插（LBS）不暴露 32E1/21E1，走 FF00 系特征。
 /// 旧 LBS 当前只记录实际发现的 GATT 属性，不据此推断未知协议。

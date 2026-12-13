@@ -10,14 +10,12 @@ final class AppModel: NSObject, ObservableObject {
 
     @Published var state: LinkState = .idle
     @Published var deviceName = "—"
-    @Published var latText = "—"
-    @Published var lonText = "—"
     @Published var sentCount = 0
     @Published var logLines: [String] = []
     @Published var permissionHint = ""
-    /// 有尾插时永远是「选点发送」，不再有"跟随手机"这回事（跟随=发真实位置，没意义）
-    @Published var manualMode = true
     @Published var manualCoord: CLLocationCoordinate2D?
+    /// 常用地点（收藏夹），点一条就直接跳过去并发送
+    @Published var favorites: [FavoritePlace] = []
     /// 地图可视中心（拖动地图时更新），供「用中心点」按钮取值
     @Published var mapCenter: CLLocationCoordinate2D?
     /// 扫描到的所有设备（可按行强制连接）
@@ -30,16 +28,14 @@ final class AppModel: NSObject, ObservableObject {
     @Published var verbose = false
     /// 国内坐标系纠偏：选点(GCJ-02) 下发前转 WGS-84，避免系统再纠偏导致偏几百米
     @Published var geoFix = true
-    /// 真正写进 NMEA 帧的那个坐标（界面直接显示，避免"以为改了其实没改"）
-    @Published var sendingText = "—"
     /// 手机当前系统定位（转成与地图目标一致的坐标系，持续展示）
     @Published var actualLocationText = "等待手机定位"
     /// 系统定位接管状态：只有这里显示「已接管」才是真的生效
     @Published var sysSwitch: SysSwitch = .unknown
     /// 手机系统定位与手选坐标的直线距离（米），-1 表示还没有样本
     @Published var sysDelta: Double = -1
-    /// 写入失败次数（帧被蓝牙层拒收时会涨，这是排查"发了但没生效"的关键数字）
-    @Published var writeFail = 0
+    /// 写入失败次数（仅用于日志限流）
+    private var writeFail = 0
 
     // MARK: 地图搜索
     @Published var searchText = ""
@@ -84,7 +80,6 @@ final class AppModel: NSObject, ObservableObject {
     private var pendingLBS: (CBPeripheral, String, NSNumber)?
     private var blocked: [UUID: Date] = [:]
     private var copyDebounce: DispatchWorkItem?
-    private var checkedMissing = false
     private var lastSentCoord: CLLocationCoordinate2D?
     private var lastLogAt = Date.distantPast
     private var loggedFirstFrame = false
@@ -125,13 +120,16 @@ final class AppModel: NSObject, ObservableObject {
         // 关键：不设这一项，App 一进后台/锁屏系统就停止投递坐标
         locManager.allowsBackgroundLocationUpdates = true
         locManager.activityType = .other
+        loadFavorites()
 
         // 仅用于模拟器截图预览：带 -manualPreview 参数启动时直接进入手动选点
         if ProcessInfo.processInfo.arguments.contains("-manualPreview") {
-            manualMode = true
             manualCoord = CLLocationCoordinate2D(latitude: 23.129, longitude: 113.264)
-            latText = "23.129000"
-            lonText = "113.264000"
+            // 模拟器没有真实收藏，注入两条用于验证收藏夹布局（与假设备同理，只存在于预览模式）
+            favorites = [
+                FavoritePlace(name: "公司", lat: 22.543099, lon: 114.057868),
+                FavoritePlace(name: "家", lat: 23.113204, lon: 113.263175)
+            ]
             // 1.6 秒后模拟"在地图上点了一下"（深圳市民中心），用于自检写回链路
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
                 self?.pickManual(CLLocationCoordinate2D(latitude: 22.543099, longitude: 114.057868))
@@ -158,7 +156,6 @@ final class AppModel: NSObject, ObservableObject {
 
         // 仅用于截图：把「定位生效」的挪过去动画跑一遍（-landPreview）
         if ProcessInfo.processInfo.arguments.contains("-landPreview") {
-            manualMode = true
             let c = CLLocationCoordinate2D(latitude: 23.113204, longitude: 113.263175)
             manualCoord = c
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -261,7 +258,6 @@ final class AppModel: NSObject, ObservableObject {
         mock = m
         authed = false
         loggedFirstFrame = false
-        checkedMissing = false
         let label = "第\(index)轮（单包上限 \(maxWrite) 字节）"
         append("【模拟】\(label) 开始，单包上限 \(maxWrite) / 帧长 138 → \(138 > maxWrite ? "分 \(Int(ceil(138.0 / Double(maxWrite)))) 片" : "一次写完")")
         setState(.connecting)
@@ -357,7 +353,6 @@ final class AppModel: NSObject, ObservableObject {
         pendingWriteSizes = [:]
         writeAckCounts = [:]
         noResponseWriteCounts = [:]
-        checkedMissing = false
     }
 
     private func cancelWatchdogs() {
@@ -369,16 +364,15 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: 手动选点
 
-    /// 实际要发送的坐标：手动模式用手选点，否则用手机定位
+    /// 实际要发送的坐标：选过点就发选点，还没选过就发手机定位
     var effectiveLocation: CLLocation? {
-        if manualMode, let c = manualCoord {
+        if let c = manualCoord {
             return CLLocation(latitude: c.latitude, longitude: c.longitude)
         }
         return lastLocation
     }
 
     /// 手机上最后一次真实定位（供「定位」按钮把地图飞回去）
-    var lastKnownCoord: CLLocationCoordinate2D? { lastLocation?.coordinate }
     var lastKnownMapCoordinate: CLLocationCoordinate2D? { lastLocation.map { displayCoord($0).coordinate } }
 
     /// 真正下发给尾插的坐标：选点是 GCJ-02，尾插坐标会被系统当 WGS-84 再纠偏，
@@ -398,38 +392,14 @@ final class AppModel: NSObject, ObservableObject {
         return CLLocation(latitude: shown.latitude, longitude: shown.longitude)
     }
 
-    func setManualMode(_ on: Bool) {
-        manualMode = on
-        if on {
-            if manualCoord == nil { manualCoord = lastLocation.map { displayCoord($0).coordinate } }
-            append("已切换到手动选点")
-        } else {
-            append("已切换回跟随手机定位")
-        }
-        sysSwitch = .unknown
-        sysDelta = -1
-        refreshCoordText()
-        DispatchQueue.main.async { self.evaluateSystemSwitch(immediate: true) }
-        sendBurst()
-    }
-
-    func pickManual(_ c: CLLocationCoordinate2D) {        manualCoord = c
-        manualMode = true
+    func pickManual(_ c: CLLocationCoordinate2D) {
+        manualCoord = c
         // 坐标一变就重新验真，否则会显示上一次的结论
         sysSwitch = .unknown
         sysDelta = -1
-        refreshCoordText()
         append(String(format: "手选坐标 %.6f, %.6f", c.latitude, c.longitude))
         DispatchQueue.main.async { self.evaluateSystemSwitch(immediate: true) }
         sendBurst()
-    }
-
-    func useCurrentAsManual() {
-        guard let loc = lastLocation else {
-            append("还没拿到手机定位，稍等")
-            return
-        }
-        pickManual(displayCoord(loc).coordinate)
     }
 
     /// 用地图当前中心点作为发送坐标（拖动地图后点这个，不依赖点击手势）
@@ -441,12 +411,37 @@ final class AppModel: NSObject, ObservableObject {
         pickManual(c)
     }
 
+    /// 回到「目前正在修改的定位」：地图飞回目标点，方便接着微调
+    func focusTarget() {
+        guard let c = manualCoord ?? mapCenter else {
+            append("还没有目标位置，先在地图上点一下")
+            return
+        }
+        mapFocus = c
+        mapFocusToken += 1
+    }
+
+    /// 回到手机真实定位
+    func focusActual() {
+        guard let c = lastKnownMapCoordinate else {
+            append("还没拿到手机定位，稍等")
+            return
+        }
+        mapFocus = c
+        mapFocusToken += 1
+    }
+
+    /// 当前目标点的坐标文本（收藏时显示，没有目标则为 nil）
+    var targetCoordText: String? {
+        guard let c = manualCoord ?? mapCenter else { return nil }
+        return String(format: "%.6f, %.6f", c.latitude, c.longitude)
+    }
+
     /// 切换坐标系纠偏后：重新验真 + 立刻重发，免得拿着旧结论骗自己
     func applyCoordSysChange() {
         sysSwitch = .unknown
         sysDelta = -1
         loggedFirstFrame = false
-        refreshCoordText()
         append(geoFix ? "坐标系：国内纠偏开（下发前转 WGS-84，地图上才对得上）"
                       : "坐标系：原样直发（不做换算）")
         DispatchQueue.main.async { self.evaluateSystemSwitch(immediate: true) }
@@ -519,7 +514,7 @@ final class AppModel: NSObject, ObservableObject {
     /// 这种旧采样差得远是正常的（新坐标还没生效），不能据此宣告"未接管"，
     /// 否则界面上会出现「未接管 → 已接管」的打脸跳变。
     private func evaluateSystemSwitch(immediate: Bool = false) {
-        guard manualMode, let m = manualCoord, let loc = lastLocation else { return }
+        guard let m = manualCoord, let loc = lastLocation else { return }
         // 比的是"其他地图上会显示的位置"：系统给的是 WGS-84，得先转回 GCJ-02
         let shown = displayCoord(loc)
         let target = CLLocation(latitude: m.latitude, longitude: m.longitude)
@@ -553,13 +548,6 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    private func refreshCoordText() {
-        guard let loc = effectiveLocation else { return }
-        latText = String(format: "%.6f", loc.coordinate.latitude)
-        lonText = String(format: "%.6f", loc.coordinate.longitude)
-        sendingText = String(format: "%.6f, %.6f", loc.coordinate.latitude, loc.coordinate.longitude)
-    }
-
     // MARK: 日志与剪贴板
 
     /// 把整段日志写进系统剪贴板，供用户直接粘贴到聊天工具
@@ -569,8 +557,9 @@ final class AppModel: NSObject, ObservableObject {
             return
         }
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let coord = effectiveLocation.map { String(format: "%.6f,%.6f", $0.coordinate.latitude, $0.coordinate.longitude) } ?? "—"
         let head = "LeoGPS v\(ver) | 状态=\(state.rawValue) | 设备=\(deviceName)"
-            + " | 已发=\(sentCount) | 坐标=\(latText),\(lonText) | 日志\(logLines.count)行"
+            + " | 已发=\(sentCount) | 坐标=\(coord) | 日志\(logLines.count)行"
         let text = ([head, "--------------------------------"] + logLines).joined(separator: "\n")
         UIPasteboard.general.string = text
         copyTip = "已复制 \(text.count) 字"
@@ -795,7 +784,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         central.stopScan()
         target = peripheral
         peripheral.delegate = self
-        checkedMissing = false
         deviceName = name.isEmpty ? "(未知设备)" : name
         setState(.connecting)
         append("发现 \(deviceName)  \(rssi) dBm，正在连接")
@@ -974,7 +962,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     private func finishDiscovery(_ peripheral: CBPeripheral) {
         guard !finishedDiscovery else { return }
         finishedDiscovery = true
-        checkedMissing = true
 
         if chGPS != nil && chAuthWrite != nil && chAuthNotify != nil {
             append("三个通道齐了，协议匹配（新尾插）")
@@ -1087,8 +1074,8 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         let payloadSize = queue.isEmpty ? nil : queue.removeFirst()
         pendingWriteSizes[key] = queue.isEmpty ? nil : queue
         if let error {
-            let n = writeFail + 1
-            DispatchQueue.main.async { self.writeFail = n }
+            writeFail += 1
+            let n = writeFail
             if n <= 5 || n % 30 == 0 {
                 append("⚠️ ATT 有响应写失败第 \(n) 次：\(key) payload=\(payloadSize.map { String($0) } ?? "?") bytes；\(BluetoothTraceFormatter.error(error))")
             }
@@ -1169,9 +1156,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             lastLogAt = Date()
         }
         lastSentCoord = c
-        DispatchQueue.main.async {
-            self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
-        }
 
         let data = NMEA.frame(for: outbound(loc), at: Date())
         if !loggedFirstFrame {
@@ -1238,7 +1222,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
     /// 模拟模式下走同一条组帧/分片逻辑，只是写入目标是内置模拟尾插
     private func sendMockFrame(_ m: MockDongle, forceLog: Bool) {
         let loc = effectiveLocation ?? CLLocation(latitude: 22.543099, longitude: 114.057868)
-        let c = loc.coordinate
         let data = NMEA.frame(for: loc, at: Date())
         if !loggedFirstFrame {
             loggedFirstFrame = true
@@ -1252,10 +1235,7 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             m.write(Data(bytes[off..<end]))
             off = end
         }
-        DispatchQueue.main.async {
-            self.sendingText = String(format: "%.6f, %.6f", c.latitude, c.longitude)
-            self.sentCount += 1
-        }
+        DispatchQueue.main.async { self.sentCount += 1 }
     }
 
     /// 坐标改动后连发 3 帧（间隔 0.2 秒），让尾插更快接受新位置，不用等下一秒
@@ -1267,12 +1247,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.sendOneFrame(forceLog: i == 0)
             }
         }
-    }
-
-    /// 选点变化后立刻发一帧，不用等下一秒
-    private func sendImmediately() {
-        guard timer != nil else { return }
-        sendOneFrame(forceLog: true)
     }
 }
 
@@ -1302,13 +1276,9 @@ extension AppModel: CLLocationManagerDelegate {
         DispatchQueue.main.async {
             let shown = self.displayCoord(loc).coordinate
             self.actualLocationText = String(format: "%.6f, %.6f", shown.latitude, shown.longitude)
-            // 验真：手动模式下，如果系统投递给 App 的定位已经变成手选坐标，
+            // 验真：系统投递给 App 的定位如果已经变成手选坐标，
             // 说明尾插已经接管了系统定位 —— 这时别的 App / 地图也会跟着变。
             self.evaluateSystemSwitch()
-            guard !self.manualMode else { return }
-            self.latText = String(format: "%.6f", loc.coordinate.latitude)
-            self.lonText = String(format: "%.6f", loc.coordinate.longitude)
-            self.sendingText = String(format: "%.6f, %.6f", loc.coordinate.latitude, loc.coordinate.longitude)
         }
     }
 

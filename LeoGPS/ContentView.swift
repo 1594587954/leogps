@@ -7,6 +7,8 @@ struct ContentView: View {
     @FocusState private var searchFocused: Bool
     @State private var showDevices = false
     @State private var showLogs = false
+    @State private var showFavAlert = false
+    @State private var favName = ""
     private let ink = Color(red: 0.10, green: 0.16, blue: 0.27)
     private let muted = Color(red: 0.40, green: 0.47, blue: 0.58)
     private let blue = Color(red: 0.18, green: 0.40, blue: 0.76)
@@ -27,12 +29,24 @@ struct ContentView: View {
                 if !model.permissionHint.isEmpty { permissionNote }
                 if !model.searchResults.isEmpty || !model.searchHint.isEmpty { searchPanel }
                 Spacer(minLength: 18)
-                locationButton
-                controlDock.padding(.top, 12)
+                jumpRow
+                controlDock.padding(.top, 10)
             }
             .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 8)
         }
         .background(surface).preferredColorScheme(.light)
+        .alert("收藏当前定位", isPresented: $showFavAlert) {
+            if #available(iOS 16.0, *) {
+                TextField("名称，例如 公司 / 家", text: $favName)
+            }
+            Button("取消", role: .cancel) { favName = "" }
+            Button("保存") {
+                model.addFavorite(name: favName)
+                favName = ""
+            }
+        } message: {
+            Text(model.targetCoordText ?? "还没有选点")
+        }
         .sheet(isPresented: $showLogs) { DiagnosticsSheet(model: model) }
         .sheet(isPresented: $showDevices) {
             DeviceSheet(model: model) { device in showDevices = false; model.connectTo(device) }
@@ -131,23 +145,89 @@ struct ContentView: View {
         .background(.white.opacity(0.98), in: RoundedRectangle(cornerRadius: 13)).padding(.horizontal, 3).padding(.top, 6)
     }
 
-    private var locationButton: some View {
-        HStack {
+    private var jumpRow: some View {
+        HStack(spacing: 8) {
             Spacer()
-            Button(action: locateMe) {
-                HStack(spacing: 7) { Image(systemName: "location.fill"); Text("回到手机位置") }
-                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(ink)
-                    .padding(.horizontal, 13).frame(height: 38).background(.white.opacity(0.96), in: Capsule())
-            }.buttonStyle(.plain)
+            pill("目前定位", symbol: "scope") { model.focusTarget() }
+            pill("手机位置", symbol: "location.fill") { model.focusActual() }
         }.padding(.bottom, 3)
     }
 
+    private func pill(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) { Image(systemName: symbol); Text(title) }
+                .font(.system(size: 11, weight: .semibold)).foregroundStyle(ink)
+                .padding(.horizontal, 12).frame(height: 36).background(.white.opacity(0.96), in: Capsule())
+        }.buttonStyle(.plain)
+    }
+
     private var controlDock: some View {
-        VStack(spacing: 12) {
-            HStack(alignment: .top, spacing: 0) {
-                coordinateColumn(title: "目标位置", value: model.sendingText, tint: blue)
-                Rectangle().fill(Color(red: 0.88, green: 0.90, blue: 0.94)).frame(width: 1, height: 50).padding(.horizontal, 12)
-                coordinateColumn(title: "手机实况", value: model.actualLocationText, tint: teal)
+        VStack(spacing: 10) {
+            favoritesStrip
+            statusLine
+            Button { model.useMapCenter() } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "scope"); Text("设为目标并发送"); Spacer(); Image(systemName: "arrow.right")
+                }
+                .font(.system(size: 14, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 15)
+                .frame(height: 45).background(ink, in: RoundedRectangle(cornerRadius: 12))
+            }.buttonStyle(.plain)
+            HStack(spacing: 8) {
+                dockAction("连接", symbol: "dot.radiowaves.left.and.right") { showDevices = true }
+                dockAction("重新连接", symbol: "arrow.clockwise") { model.restart() }
+                dockAction("诊断日志", symbol: "waveform.path") { showLogs = true }
+            }
+        }
+        .padding(13).background(Color.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white, lineWidth: 1))
+        .shadow(color: ink.opacity(0.10), radius: 18, y: 6)
+    }
+
+    /// 收藏夹：点一条直接跳过去并发送；长按删除
+    private var favoritesStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(model.favorites) { place in
+                    Button { model.goToFavorite(place) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "mappin").font(.system(size: 9, weight: .bold))
+                            Text(place.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                        }
+                        .foregroundStyle(ink).padding(.horizontal, 10).frame(height: 30)
+                        .background(surface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button(role: .destructive) { model.removeFavorite(place) } label: {
+                            Label("删除「\(place.name)」", systemImage: "trash")
+                        }
+                    }
+                }
+                Button {
+                    favName = ""
+                    showFavAlert = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus").font(.system(size: 9, weight: .bold))
+                        Text("收藏").font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(blue).padding(.horizontal, 10).frame(height: 30)
+                    .background(blue.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// 只留实际位置和它与目标点的相差
+    private var statusLine: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("实际位置").font(.system(size: 10, weight: .semibold)).foregroundStyle(muted)
+                Text(model.actualLocationText)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.62)
+                Spacer(minLength: 2)
             }
             HStack(spacing: 7) {
                 Image(systemName: model.sysSwitch == .effective ? "checkmark.circle.fill" : "circle.dotted")
@@ -157,29 +237,6 @@ struct ContentView: View {
                 Text(model.sysDelta >= 0 ? String(format: "相差 %.0f m", model.sysDelta) : "相差 —").foregroundStyle(muted)
                 Text("· 已发 \(model.sentCount)").foregroundStyle(muted)
             }.font(.system(size: 10, weight: .semibold, design: .rounded))
-            Button { model.useMapCenter() } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "scope"); Text("设为目标并发送"); Spacer(); Image(systemName: "arrow.right")
-                }
-                .font(.system(size: 14, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 15)
-                .frame(height: 47).background(ink, in: RoundedRectangle(cornerRadius: 12))
-            }.buttonStyle(.plain)
-            HStack(spacing: 8) {
-                dockAction("连接", symbol: "dot.radiowaves.left.and.right") { showDevices = true }
-                dockAction("重新连接", symbol: "arrow.clockwise") { model.restart() }
-                dockAction("诊断日志", symbol: "waveform.path") { showLogs = true }
-            }
-        }
-        .padding(14).background(Color.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white, lineWidth: 1))
-        .shadow(color: ink.opacity(0.10), radius: 18, y: 6)
-    }
-
-    private func coordinateColumn(title: String, value: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) { Circle().fill(tint).frame(width: 6, height: 6); Text(title).font(.system(size: 10, weight: .semibold)).foregroundStyle(muted) }
-            Text(value).font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(ink)
-                .lineLimit(1).minimumScaleFactor(0.62).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -196,14 +253,6 @@ struct ContentView: View {
         case .connecting, .authing, .scanning, .waiting: Color(red: 0.85, green: 0.56, blue: 0.12)
         case .diagnosing: blue
         case .idle: muted.opacity(0.65)
-        }
-    }
-
-    private func locateMe() {
-        if let coordinate = model.manualMode ? model.manualCoord : nil {
-            model.mapFocus = coordinate; model.mapFocusToken += 1
-        } else if let coordinate = model.lastKnownMapCoordinate {
-            model.mapFocus = coordinate; model.mapFocusToken += 1
         }
     }
 }
