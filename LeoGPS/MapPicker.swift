@@ -273,6 +273,5 @@ struct MapCrosshair: View {
         }
         .frame(width: 34, height: 34)
         .allowsHitTesting(false)
-        .offset(y: -9)
     }
 }

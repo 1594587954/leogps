@@ -20,7 +20,7 @@ struct ContentView: View {
                       land: model.landCoord, landToken: model.landToken,
                       onPick: { model.pickManual($0) },
                       onCenterChange: { model.mapCenter = $0 }).ignoresSafeArea()
-            MapCrosshair().offset(y: -26)
+            MapCrosshair()
             VStack(spacing: 0) {
                 topBar
                 searchBar
