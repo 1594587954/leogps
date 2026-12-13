@@ -225,6 +225,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var geoFix = true
     /// 真正写进 NMEA 帧的那个坐标（界面直接显示，避免"以为改了其实没改"）
     @Published var sendingText = "—"
+    /// 手机当前系统定位（转成与地图目标一致的坐标系，持续展示）
+    @Published var actualLocationText = "等待手机定位"
     /// 系统定位接管状态：只有这里显示「已接管」才是真的生效
     @Published var sysSwitch: SysSwitch = .unknown
     /// 手机系统定位与手选坐标的直线距离（米），-1 表示还没有样本
@@ -1218,6 +1220,10 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
         legacyUuidDump = dump
         append("这台设备不是 Leo 新协议，特征清单：\(dump.isEmpty ? "（无可用特征）" : dump)")
 
+        if (peripheral.name ?? deviceName).localizedCaseInsensitiveContains("LBS") {
+            append("MFi 状态检查：已通过 BLE 发现服务；当前 GATT 未提供认证有效期字段，无法判定旧尾插的 MFi 认证是否过期（BLE 连接成功不等于 MFi 认证通过）")
+        }
+
         if chGPS == nil { append("没有 32E1（新协议 GPS 通道）") }
         if chAuthWrite == nil { append("没有 21E1（新协议握手通道）") }
 
@@ -1552,6 +1558,8 @@ extension AppModel: CLLocationManagerDelegate {
         guard let loc = locations.last else { return }
         lastLocation = loc
         DispatchQueue.main.async {
+            let shown = self.displayCoord(loc).coordinate
+            self.actualLocationText = String(format: "%.6f, %.6f", shown.latitude, shown.longitude)
             // 验真：手动模式下，如果系统投递给 App 的定位已经变成手选坐标，
             // 说明尾插已经接管了系统定位 —— 这时别的 App / 地图也会跟着变。
             self.evaluateSystemSwitch()

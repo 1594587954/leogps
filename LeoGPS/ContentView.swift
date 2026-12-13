@@ -220,6 +220,20 @@ struct ContentView: View {
                 }
             }
 
+            HStack(spacing: 6) {
+                Text("手机当前")
+                    .foregroundStyle(muted)
+                Text(model.actualLocationText)
+                    .foregroundStyle(ink.opacity(0.78))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 2)
+                Text(model.sysDelta >= 0 ? String(format: "距目标 %.0f m", model.sysDelta) : "距目标 —")
+                    .foregroundStyle(muted)
+                    .fixedSize()
+            }
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+
             Button { model.useMapCenter() } label: {
                 HStack(spacing: 9) {
                     Image(systemName: "paperplane.fill")
