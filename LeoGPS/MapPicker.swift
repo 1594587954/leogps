@@ -18,7 +18,6 @@ struct MapPicker: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let mv = MKMapView()
         mv.delegate = context.coordinator
-        mv.overrideUserInterfaceStyle = .dark
         mv.isPitchEnabled = false
         mv.isRotateEnabled = false
         mv.showsCompass = false
@@ -147,7 +146,7 @@ final class LandMarkView: MKAnnotationView {
         isUserInteractionEnabled = false
         centerOffset = .zero
 
-        let accent = UIColor(red: 0.73, green: 0.94, blue: 0.43, alpha: 1)
+        let accent = UIColor(red: 0.96, green: 0.36, blue: 0.25, alpha: 1)
 
         halo.path = UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: 24, height: 24)).cgPath
         halo.fillColor = UIColor.black.withAlphaComponent(0.18).cgColor
@@ -205,7 +204,7 @@ struct MapCrosshair: View {
                 .frame(width: 18, height: 18)
                 .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
             Circle()
-                .stroke(Color(red: 0.73, green: 0.94, blue: 0.43), lineWidth: 3)
+                .stroke(Color(red: 0.96, green: 0.36, blue: 0.25), lineWidth: 3)
                 .frame(width: 18, height: 18)
             Circle()
                 .fill(Color(red: 0.91, green: 0.30, blue: 0.24))
