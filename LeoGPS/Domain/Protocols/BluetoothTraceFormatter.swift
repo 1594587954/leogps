@@ -19,20 +19,7 @@ enum BluetoothTraceFormatter {
     static func error(_ error: Error?) -> String {
         guard let error else { return "" }
         let value = error as NSError
-        var result = "\(value.localizedDescription) [\(value.domain) code=\(value.code)]"
-        guard value.domain == "CBATTErrorDomain" else { return result }
-        let meaning: String?
-        switch value.code {
-        case 2: meaning = "read not permitted"
-        case 3: meaning = "write not permitted"
-        case 5: meaning = "ATT insufficient authentication; this alone does not prove MFi expiry"
-        case 8: meaning = "ATT insufficient authorization; this alone does not prove MFi expiry"
-        case 12: meaning = "ATT encryption key too short"
-        case 15: meaning = "ATT insufficient encryption"
-        default: meaning = nil
-        }
-        if let meaning { result += " (\(meaning))" }
-        return result
+        return "\(value.localizedDescription) [\(value.domain) code=\(value.code)]"
     }
 
     static func hex(_ data: Data, limit: Int = 24) -> String {

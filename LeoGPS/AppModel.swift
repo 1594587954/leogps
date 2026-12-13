@@ -997,14 +997,6 @@ extension AppModel: CBCentralManagerDelegate, CBPeripheralDelegate {
             .joined(separator: "  ")
         append("这台设备不匹配 Leo 握手协议，GATT 特征：\(dump.isEmpty ? "（无可用特征）" : dump)")
 
-        if (peripheral.name ?? deviceName).localizedCaseInsensitiveContains("LBS") {
-            append("MFi 状态检查：CoreBluetooth 仅暴露 BLE/GATT；没有 MFi/iAP 认证状态或证书到期 API，当前无法判断认证是否失效")
-            let observed = LegacyDiagnosticUUID.observedOnLBS123456
-                .map { "\($0.service)/\($0.characteristic)=\($0.properties)" }
-                .joined(separator: "、")
-            append("LBS 已观察 GATT 项（用于对照实测清单，不代表协议）：\(observed)")
-        }
-
         if chGPS == nil { append("没有 32E1（新协议 GPS 通道）") }
         if chAuthWrite == nil { append("没有 21E1（新协议握手通道）") }
         if chAuthNotify == nil { append("没有 21E2（新协议握手回执通道）；不绕过握手发送定位") }

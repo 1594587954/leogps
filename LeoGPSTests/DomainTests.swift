@@ -73,7 +73,7 @@ final class DomainTests: XCTestCase {
         XCTAssertEqual(LocationTakeoverVerifier.evaluate(distanceMeters: nil, previous: .unknown, immediate: false), .unknown)
     }
 
-    func testBluetoothTraceFormatterIdentifiesWritePropertiesAndNonMFiErrors() {
+    func testBluetoothTraceFormatterPreservesRawSystemError() {
         let properties = CBCharacteristicProperties.write.union(.notify)
         let formattedProperties = BluetoothTraceFormatter.properties(properties)
         XCTAssertTrue(formattedProperties.contains("write-response"))
@@ -83,7 +83,7 @@ final class DomainTests: XCTestCase {
                             userInfo: [NSLocalizedDescriptionKey: "Insufficient Authentication"])
         let diagnostic = BluetoothTraceFormatter.error(error)
         XCTAssertTrue(diagnostic.contains("code=5"))
-        XCTAssertTrue(diagnostic.contains("does not prove MFi expiry"))
+        XCTAssertTrue(diagnostic.contains("CBATTErrorDomain"))
         XCTAssertEqual(BluetoothTraceFormatter.hex(Data([0x24, 0x47]), limit: 2), "24 47")
     }
 }
