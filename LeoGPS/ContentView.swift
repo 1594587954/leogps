@@ -1,17 +1,22 @@
 import SwiftUI
 import MapKit
+import UIKit
 
-/// 极简界面：地图打底 + 顶部搜索 + 右侧文字按钮 + 底部一张卡（状态/坐标/发送）。
+/// 落点：地图选点与蓝牙发送的主界面。
 struct ContentView: View {
-    @EnvironmentObject var model: AppModel
+    @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showLog = false
     @State private var showDevices = false
+    @State private var showShareLogs = false
     @FocusState private var searchFocused: Bool
 
-    private let teal = Color(red: 0.33, green: 0.75, blue: 0.81)
-    private let ink = Color(red: 0.11, green: 0.13, blue: 0.15)
+    private let accent = Color(red: 0.73, green: 0.94, blue: 0.43)
+    private let ink = Color(red: 0.92, green: 0.96, blue: 0.93)
+    private let muted = Color(red: 0.60, green: 0.68, blue: 0.65)
+    private let panel = Color(red: 0.055, green: 0.095, blue: 0.09)
+    private let border = Color.white.opacity(0.10)
 
     var body: some View {
         ZStack {
@@ -20,45 +25,54 @@ struct ContentView: View {
                       focusToken: model.mapFocusToken,
                       land: model.landCoord,
                       landToken: model.landToken,
-                      onPick: { c in model.pickManual(c) },
-                      onCenterChange: { c in model.mapCenter = c })
+                      onPick: { model.pickManual($0) },
+                      onCenterChange: { model.mapCenter = $0 })
                 .ignoresSafeArea()
 
+            LinearGradient(colors: [.black.opacity(0.30), .clear, .black.opacity(0.10)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+
             MapCrosshair()
+                .offset(y: -34)
 
             VStack(spacing: 0) {
+                header
                 searchBar
                 if !model.permissionHint.isEmpty {
                     Text(model.permissionHint)
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(red: 0.75, green: 0.35, blue: 0.1))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.orange.opacity(0.95))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 6)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 8)
                 }
                 if !model.searchResults.isEmpty || !model.searchHint.isEmpty {
                     searchPanel
                 }
-                Spacer(minLength: 0)
-            }
 
-            VStack(spacing: 10) {
-                Spacer(minLength: 0)
-                HStack(spacing: 8) {
+                Spacer(minLength: 16)
+
+                HStack {
                     Spacer()
-                    VStack(spacing: 8) {
-                        textButton("定位") { locateMe() }
-                        textButton("重连") { model.restart() }
-                        textButton("设备") { showDevices = true }
-                        textButton("日志") { showLog = true }
+                    VStack(spacing: 9) {
+                        mapAction("定位", symbol: "location.fill") { locateMe() }
+                        mapAction("重连", symbol: "arrow.clockwise") { model.restart() }
+                        mapAction("设备", symbol: "dot.radiowaves.left.and.right") { showDevices = true }
+                        mapAction("日志", symbol: "text.alignleft") { showLog = true }
                     }
                 }
-                bottomCard
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+
+                targetCard
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
         }
-        .background(Color(red: 0.95, green: 0.96, blue: 0.97))
+        .background(Color(red: 0.025, green: 0.045, blue: 0.043))
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $showLog) { logSheet }
         .sheet(isPresented: $showDevices) { deviceSheet }
         .onChange(of: scenePhase) { phase in
@@ -66,276 +80,380 @@ struct ContentView: View {
         }
     }
 
-    private func locateMe() {
-        if let c = model.manualMode ? model.manualCoord : nil {
-            model.mapFocus = c
-            model.mapFocusToken += 1
-        } else if let c = model.lastKnownCoord {
-            model.mapFocus = c
-            model.mapFocusToken += 1
+    private var header: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12).fill(accent)
+                Image(systemName: "scope")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(panel)
+            }
+            .frame(width: 40, height: 40)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("落点")
+                    .font(.system(size: 21, weight: .bold, design: .rounded))
+                    .foregroundStyle(ink)
+                Text("LOCATION")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(2.2)
+                    .foregroundStyle(muted)
+            }
+
+            Spacer()
+
+            Button { showDevices = true } label: {
+                HStack(spacing: 7) {
+                    Circle().fill(stateColor).frame(width: 7, height: 7)
+                    Text(model.state.rawValue)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(ink)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(muted)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
     }
 
-    // MARK: 顶部搜索
-
     private var searchBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(ink.opacity(0.55))
-                TextField("搜地点或坐标", text: $model.searchText)
-                    .font(.system(size: 14))
-                    .foregroundColor(ink)
-                    .submitLabel(.search)
-                    .focused($searchFocused)
-                    .onSubmit { model.search() }
-                if !model.searchText.isEmpty {
-                    Button {
-                        model.searchText = ""
-                        model.searchResults = []
-                        model.searchHint = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundColor(ink.opacity(0.3))
-                    }
-                }
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(accent)
+            TextField("搜索地点或输入坐标", text: $model.searchText)
+                .font(.system(size: 15))
+                .foregroundStyle(ink)
+                .submitLabel(.search)
+                .focused($searchFocused)
+                .onSubmit { searchFocused = false; model.search() }
+            if !model.searchText.isEmpty {
                 Button {
-                    searchFocused = false
-                    model.search()
+                    model.searchText = ""
+                    model.searchResults = []
+                    model.searchHint = ""
                 } label: {
-                    Text("搜索")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(teal)
-                        .cornerRadius(13)
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(muted)
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Color.white)
-            .cornerRadius(22)
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            Button {
+                searchFocused = false
+                model.search()
+            } label: {
+                Text("搜索")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(panel)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
+        .padding(.leading, 15)
+        .padding(.trailing, 7)
+        .frame(height: 52)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(border, lineWidth: 1))
+        .padding(.horizontal, 14)
     }
 
     private var searchPanel: some View {
         VStack(spacing: 0) {
             if model.searching {
-                HStack(spacing: 8) {
-                    ProgressView().scaleEffect(0.8)
-                    Text("搜索中").font(.system(size: 13)).foregroundColor(ink.opacity(0.6))
+                HStack(spacing: 9) {
+                    ProgressView().tint(accent)
+                    Text("正在搜索").foregroundStyle(muted)
                     Spacer()
                 }
-                .padding(12)
+                .font(.system(size: 13))
+                .padding(14)
             } else if model.searchResults.isEmpty {
                 Text(model.searchHint)
                     .font(.system(size: 13))
-                    .foregroundColor(ink.opacity(0.55))
+                    .foregroundStyle(muted)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                    .padding(14)
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(model.searchResults) { h in
+                        ForEach(model.searchResults) { hit in
                             Button {
                                 searchFocused = false
-                                model.applySearchResult(h)
+                                model.applySearchResult(hit)
                                 model.searchResults = []
                                 model.searchHint = ""
                             } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .font(.system(size: 17))
-                                        .foregroundColor(teal)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(h.title)
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundColor(ink)
-                                            .lineLimit(1)
-                                        Text(String(format: "%.6f, %.6f", h.lat, h.lon))
+                                HStack(spacing: 11) {
+                                    Image(systemName: "mappin.and.ellipse")
+                                        .foregroundStyle(accent)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(hit.title).foregroundStyle(ink).lineLimit(1)
+                                        Text(String(format: "%.6f, %.6f", hit.lat, hit.lon))
                                             .font(.system(size: 11, design: .monospaced))
-                                            .foregroundColor(ink.opacity(0.45))
-                                            .lineLimit(1)
+                                            .foregroundStyle(muted)
                                     }
                                     Spacer()
+                                    Image(systemName: "arrow.up.left")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(muted)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
+                                .font(.system(size: 14, weight: .medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
                                 .contentShape(Rectangle())
                             }
-                            Divider().padding(.leading, 40)
+                            .buttonStyle(.plain)
+                            Rectangle().fill(border).frame(height: 1).padding(.leading, 42)
                         }
                     }
                 }
                 .frame(maxHeight: 250)
             }
         }
-        .background(Color.white)
-        .cornerRadius(16)
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-        .padding(.horizontal, 12)
+        .background(panel.opacity(0.96), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(border, lineWidth: 1))
+        .padding(.horizontal, 14)
         .padding(.top, 8)
     }
 
-    // MARK: 底部卡片
-
-    private var bottomCard: some View {
-        VStack(spacing: 9) {
-            HStack(spacing: 7) {
-                Circle().fill(dotColor).frame(width: 8, height: 8)
-                Text(model.state.rawValue)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(ink)
+    private var targetCard: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Label("目标位置", systemImage: "scope")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(muted)
                 Spacer()
-                Text("已发 \(model.sentCount)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(ink.opacity(0.4))
+                HStack(spacing: 6) {
+                    Circle().fill(systemColor).frame(width: 6, height: 6)
+                    Text(model.sysSwitch.rawValue)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(systemColor)
+                }
             }
 
-            HStack(spacing: 8) {
+            HStack(alignment: .lastTextBaseline, spacing: 8) {
                 Text(model.sendingText)
-                    .font(.system(size: 16, weight: .medium, design: .monospaced))
-                    .foregroundColor(ink)
+                    .font(.system(size: 19, weight: .medium, design: .monospaced))
+                    .foregroundStyle(ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
+                Spacer(minLength: 4)
+                Text("已发 \(model.sentCount)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(muted)
+            }
+
+            Button { model.useMapCenter() } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "location.circle.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                    Text("设为目标")
+                        .font(.system(size: 16, weight: .bold))
+                    Spacer()
+                    Text("发送位置")
+                        .font(.system(size: 12, weight: .semibold))
+                        .opacity(0.78)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 12, weight: .bold))
+                }
+                .foregroundStyle(panel)
+                .padding(.horizontal, 16)
+                .frame(height: 52)
+                .background(
+                    LinearGradient(colors: [accent, Color(red: 0.58, green: 0.86, blue: 0.34)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 15))
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 6) {
+                Circle().fill(stateColor).frame(width: 6, height: 6)
+                Text(model.state.rawValue)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(muted)
                 Spacer()
-                Text(model.sysSwitch.rawValue)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(sysColor)
-            }
-
-            Button {
-                model.useMapCenter()
-            } label: {
-                Text("发送")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(teal)
-                    .cornerRadius(12)
+                Text("拖动地图移动准星 · 点地图直接选点")
+                    .font(.system(size: 10))
+                    .foregroundStyle(muted.opacity(0.85))
             }
         }
-        .padding(13)
-        .background(Color.white)
-        .cornerRadius(18)
-        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
-        .frame(maxWidth: .infinity)
+        .padding(16)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(border, lineWidth: 1))
+        .shadow(color: .black.opacity(0.25), radius: 22, y: 8)
     }
 
-    private func textButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func mapAction(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(ink.opacity(0.75))
-                .frame(width: 50, height: 32)
-                .background(Color.white.opacity(0.96))
-                .cornerRadius(9)
-                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ink)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .frame(width: 82, height: 38)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13))
+            .overlay(RoundedRectangle(cornerRadius: 13).stroke(border, lineWidth: 1))
         }
+        .buttonStyle(.plain)
     }
-
-    // MARK: 日志页
 
     private var logSheet: some View {
         NavigationView {
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    Button(model.verbose ? "详细 ✓" : "详细") { model.verbose.toggle() }
-                        .font(.system(size: 12, weight: .medium))
-                    Button(model.autoCopy ? "自动复制 ✓" : "自动复制") { model.autoCopy.toggle() }
-                        .font(.system(size: 12, weight: .medium))
-                    Button(model.geoFix ? "纠偏 ✓" : "纠偏") {
+            VStack(spacing: 12) {
+                HStack(spacing: 7) {
+                    logToggle(model.verbose ? "详细 ✓" : "详细") { model.verbose.toggle() }
+                    logToggle(model.autoCopy ? "自动复制 ✓" : "自动复制") { model.autoCopy.toggle() }
+                    logToggle(model.geoFix ? "纠偏 ✓" : "纠偏") {
                         model.geoFix.toggle()
                         model.applyCoordSysChange()
                     }
-                    .font(.system(size: 12, weight: .medium))
-                    Spacer()
-                    Button("复制") { model.copyLogToClipboard() }
-                        .font(.system(size: 12, weight: .semibold))
+                    Spacer(minLength: 0)
+                    logToggle("复制") { model.copyLogToClipboard() }
+                    logToggle("分享") { showShareLogs = true }
                 }
-                .foregroundColor(ink)
-                .padding(.horizontal, 14)
 
                 if !model.copyTip.isEmpty {
                     Text(model.copyTip)
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(red: 0.2, green: 0.6, blue: 0.35))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(accent)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
                 }
 
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(model.logLines.enumerated()), id: \.offset) { _, line in
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(model.logLines.enumerated()), id: \.offset) { index, line in
                                 Text(line)
                                     .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(ink.opacity(0.75))
+                                    .foregroundStyle(ink.opacity(0.84))
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .id(index)
                             }
                         }
-                        .padding(14)
+                        .padding(.vertical, 5)
                     }
                     .onChange(of: model.logLines.count) { count in
                         if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
                     }
                 }
             }
-            .background(Color(red: 0.96, green: 0.97, blue: 0.98))
-            .navigationTitle("日志")
+            .padding(14)
+            .background(panel.ignoresSafeArea())
+            .navigationTitle("运行日志")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showShareLogs) {
+            ActivitySheet(items: [model.logLines.joined(separator: "\n")])
+        }
     }
-
-    // MARK: 附近设备
 
     private var deviceSheet: some View {
         NavigationView {
-            List {
-                ForEach(model.devices.sorted { $0.rssi > $1.rssi }) { d in
-                    Button {
-                        showDevices = false
-                        model.connectTo(d)
-                    } label: {
-                        HStack {
-                            Text(d.name.isEmpty ? "(无名)" : d.name)
-                                .font(.system(size: 14, design: .monospaced))
-                                .foregroundColor(ink)
-                            Spacer()
-                            Text("\(d.rssi) dBm")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(ink.opacity(0.45))
+            ScrollView {
+                VStack(spacing: 9) {
+                    ForEach(model.devices.sorted { $0.rssi > $1.rssi }) { device in
+                        Button {
+                            showDevices = false
+                            model.connectTo(device)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(accent)
+                                    .frame(width: 38, height: 38)
+                                    .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(device.name.isEmpty ? "(无名)" : device.name)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(ink)
+                                    Text(device.services)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(muted)
+                                }
+                                Spacer()
+                                Text("\(device.rssi) dBm")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(muted)
+                            }
+                            .padding(12)
+                            .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))
+                            .overlay(RoundedRectangle(cornerRadius: 15).stroke(border, lineWidth: 1))
                         }
+                        .buttonStyle(.plain)
                     }
                 }
+                .padding(14)
             }
-            .navigationTitle("附近设备 \(model.devices.count)")
+            .background(panel.ignoresSafeArea())
+            .navigationTitle("附近设备 · \(model.devices.count)")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .preferredColorScheme(.dark)
     }
 
-    private var sysColor: Color {
-        switch model.sysSwitch {
-        case .effective: return Color(red: 0.13, green: 0.62, blue: 0.36)
-        case .notEffective: return Color(red: 0.87, green: 0.45, blue: 0.13)
-        case .checking: return Color(red: 0.45, green: 0.55, blue: 0.62)
-        case .unknown: return Color(red: 0.6, green: 0.63, blue: 0.66)
+    private func logToggle(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.07), in: Capsule())
+            .buttonStyle(.plain)
+    }
+
+    private func locateMe() {
+        if let coordinate = model.manualMode ? model.manualCoord : nil {
+            model.mapFocus = coordinate
+            model.mapFocusToken += 1
+        } else if let coordinate = model.lastKnownCoord {
+            model.mapFocus = coordinate
+            model.mapFocusToken += 1
         }
     }
 
-    private var dotColor: Color {
+    private var stateColor: Color {
         switch model.state {
-        case .running: return Color(red: 0.13, green: 0.62, blue: 0.36)
-        case .scanning, .connecting, .authing: return Color(red: 0.93, green: 0.68, blue: 0.15)
-        case .waiting: return Color(red: 0.87, green: 0.45, blue: 0.13)
-        case .idle: return Color(red: 0.7, green: 0.72, blue: 0.75)
+        case .running: return accent
+        case .scanning, .connecting, .authing: return Color.orange
+        case .waiting: return Color(red: 1.0, green: 0.42, blue: 0.35)
+        case .idle: return muted
         }
     }
+
+    private var systemColor: Color {
+        switch model.sysSwitch {
+        case .effective: return accent
+        case .notEffective: return Color(red: 1.0, green: 0.55, blue: 0.40)
+        case .checking: return Color(red: 0.45, green: 0.80, blue: 0.94)
+        case .unknown: return muted
+        }
+    }
+}
+
+private struct ActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

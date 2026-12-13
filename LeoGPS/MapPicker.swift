@@ -18,6 +18,7 @@ struct MapPicker: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let mv = MKMapView()
         mv.delegate = context.coordinator
+        mv.overrideUserInterfaceStyle = .dark
         mv.isPitchEnabled = false
         mv.isRotateEnabled = false
         mv.showsCompass = false
@@ -146,7 +147,7 @@ final class LandMarkView: MKAnnotationView {
         isUserInteractionEnabled = false
         centerOffset = .zero
 
-        let teal = UIColor(red: 0.33, green: 0.75, blue: 0.81, alpha: 1)
+        let accent = UIColor(red: 0.73, green: 0.94, blue: 0.43, alpha: 1)
 
         halo.path = UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: 24, height: 24)).cgPath
         halo.fillColor = UIColor.black.withAlphaComponent(0.18).cgColor
@@ -154,12 +155,12 @@ final class LandMarkView: MKAnnotationView {
 
         ring.path = UIBezierPath(ovalIn: CGRect(x: 2, y: 2, width: 26, height: 26)).cgPath
         ring.fillColor = UIColor.clear.cgColor
-        ring.strokeColor = teal.cgColor
+        ring.strokeColor = accent.cgColor
         ring.lineWidth = 3
         layer.addSublayer(ring)
 
         dot.path = UIBezierPath(ovalIn: CGRect(x: 8, y: 8, width: 14, height: 14)).cgPath
-        dot.fillColor = teal.cgColor
+        dot.fillColor = accent.cgColor
         dot.strokeColor = UIColor.white.cgColor
         dot.lineWidth = 2.5
         layer.addSublayer(dot)
@@ -204,7 +205,7 @@ struct MapCrosshair: View {
                 .frame(width: 18, height: 18)
                 .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
             Circle()
-                .stroke(Color(red: 0.30, green: 0.72, blue: 0.80), lineWidth: 3)
+                .stroke(Color(red: 0.73, green: 0.94, blue: 0.43), lineWidth: 3)
                 .frame(width: 18, height: 18)
             Circle()
                 .fill(Color(red: 0.91, green: 0.30, blue: 0.24))
